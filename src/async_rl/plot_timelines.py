@@ -155,21 +155,7 @@ def record_sim_trace(
     num_ticks: int = 60,
     seed: int = 0,
 ) -> dict[str, np.ndarray]:
-    """Record per-tick obs_ready and every timer's active/discarded traces from agent.sim on GPU.
-
-    Works for any agent PyTree exposing ``agent.sim(observation, rng)`` and ``agent.timers``.
-
-    Args:
-        initial_agent: Initialized agent PyTree with ``timers`` and ``sim(observation, rng)``.
-        async_env: AsyncEnvironment wrapping a Gymnax environment.
-        env_params: Environment parameters passed to ``async_env.reset`` and ``async_env.step``.
-        num_ticks: Number of simulator ticks to record.
-        seed: Base PRNG seed for environment reset and step keys.
-
-    Returns:
-        Dictionary containing ``obs_ready`` plus ``<name>_active`` and ``<name>_discarded``
-        boolean NumPy arrays of length ``num_ticks`` for every timer in ``initial_agent.timers``.
-    """
+    """Record per-tick obs_ready and every timer's active/discarded traces from agent.schedule on GPU."""
     reset_key, agent_key, step_key = jax.random.split(jax.random.key(seed), 3)
     initial_observation, initial_environment_state = async_env.reset(reset_key, env_params)
     initial_env_observation = EnvObservation(
@@ -179,7 +165,8 @@ def record_sim_trace(
 
     def _step_tick(carry, tick_index):
         agent, environment_state, environment_observation, rng = carry
-        agent, action, step_ticks, _, _, rng = agent.sim(environment_observation, rng)
+        step_fn = agent.schedule if hasattr(agent, "schedule") else agent.sim
+        agent, action, step_ticks, _, _, rng = step_fn(environment_observation, rng)
         next_observation, environment_state, reward, done, info = async_env.step(
             jax.random.fold_in(step_key, tick_index),
             environment_state,
@@ -219,25 +206,15 @@ def _record_single_model(
     agent_config: Any,
     update_ticks_override: int | None = None,
 ) -> dict[str, np.ndarray]:
-    """Execute one deterministic JAX rollout of agent_class.sim on GPU and return per-tick traces.
-
-    Args:
-        agent_class: SimAgent subclass exposing sim and TimedMethod timers.
-        args: Timeline plot command-line settings.
-        agent_config: Algorithm configuration object (PPO, TreeQNConfig, or QRCConfig).
-        update_ticks_override: Optional override for update/learn duration in ticks.
-
-    Returns:
-        Dictionary mapping trace field names to 1D boolean NumPy arrays of length args.num_ticks.
-    """
+    """Execute one deterministic JAX rollout of agent_class.schedule on GPU and return per-tick traces."""
     raw_env, env_params = gymnax.make("CartPole-v1")
-    async_env = AsyncEnvironment(raw_env, busy_action=0, environment_step_per_ticks=args.env_step_rate)
+    async_env = AsyncEnvironment(raw_env, environment_tick_rate=1, agent_tick_rate=args.env_step_rate)
     initial_observation, _ = async_env.reset(jax.random.key(0), env_params)
     update_cost = args.update_ticks if update_ticks_override is None else update_ticks_override
 
     if args.algorithm == "ppo":
         workload = {"perceive": args.perceive_ticks, "act": args.act_ticks, "background_plan": update_cost}
-        initial_agent, _ = agent_class.create(
+        initial_agent, _ = agent_class.init(
             agent_config, 2, False, initial_observation.shape, jax.random.key(1), workload_ticks=workload
         )
         update_key = "background_plan"
@@ -248,13 +225,13 @@ def _record_single_model(
             "act": args.act_ticks,
             "background_plan": update_cost,
         }
-        initial_agent, _ = agent_class.create(
+        initial_agent, _ = agent_class.init(
             agent_config, 2, initial_observation.shape, jax.random.key(1), workload_ticks=workload
         )
         update_key = "background_plan"
     elif args.algorithm == "qrc":
         workload = {"perceive": args.perceive_ticks, "act": args.act_ticks, "learn": update_cost}
-        initial_agent, _ = agent_class.create(
+        initial_agent, _ = agent_class.init(
             agent_config, 2, initial_observation.shape, jax.random.key(1), workload_ticks=workload
         )
         update_key = "learn"
@@ -1212,7 +1189,7 @@ def plot_sim_timeline(
     height = _panel_geometry(overlaps, annotation_mode, True)["top_limit"]
     figure, axes = plt.subplots(1, 1, figsize=(width_inches, height))
     figure.subplots_adjust(left=0.0, right=1.0, top=1.0, bottom=0.0)
-    _draw_panel(axes, panel, int(async_env.environment_step_per_ticks), step_duration, update_ticks, 0, width_inches, palette)
+    _draw_panel(axes, panel, int(async_env.agent_tick_rate), step_duration, update_ticks, 0, width_inches, palette)
     output_path.parent.mkdir(parents=True, exist_ok=True)
     figure.savefig(output_path, bbox_inches="tight", pad_inches=0.04)
     plt.close(figure)

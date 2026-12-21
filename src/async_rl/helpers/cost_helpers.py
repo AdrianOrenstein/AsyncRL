@@ -1,4 +1,4 @@
-"""Deterministic XLA cost estimation helpers kept separate from AsyncInterface.
+"""Deterministic XLA cost estimation helpers kept separate from AgentAsyncInterface.
 
 XLA exposes three deterministic hardware-aware signals on compiled executables
 for future analytical roofline modeling without noisy wall-clock timing:

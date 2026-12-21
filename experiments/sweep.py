@@ -17,6 +17,7 @@ import gymnax
 import jax
 import jax.numpy as jnp
 import tyro
+from algs.agent_designs import accumulate_discounted_reward
 from algs.ppo import AsyncPPO, SemiMDPPPO, UpdateObservingPPO
 from algs.qrc import AsyncQRC, QRCConfig, SemiMDPQRC, UpdateObservingQRC
 from algs.stream_spr import (
@@ -32,7 +33,7 @@ from algs.treeqn import AsyncTreeQN, SemiMDPTreeQN, TreeQNConfig, UpdateObservin
 from async_rl import AsyncEnvironment
 from brg.experiment import Experiment
 from brg.experiment._scan import CallbackCheckRateWarning, SlowChunkWarning
-from sim.sim import EnvObservation, accumulate_discounted_reward, clear_all_tick_flags
+from sim.sim import EnvObservation, clear_all_tick_flags
 from src.configs.ExpConfig import ExpConfig
 
 warnings.filterwarnings("ignore", category=CallbackCheckRateWarning)
@@ -253,7 +254,7 @@ def load_ppo_config(args: SweepArgs) -> Any:
     )
 
 
-def _create_ppo(
+def _init_ppo(
     cls: type[Any],
     config: Any,
     action_dim: int,
@@ -263,7 +264,7 @@ def _create_ppo(
     reward_gamma: float,
     defer_update: bool,
 ) -> tuple[Any, jax.Array]:
-    return cls.create(
+    return cls.init(
         config,
         action_dim,
         False,
@@ -276,7 +277,7 @@ def _create_ppo(
     )
 
 
-def _create_tree(
+def _init_tree(
     cls: type[Any],
     config: Any,
     action_dim: int,
@@ -286,7 +287,7 @@ def _create_tree(
     reward_gamma: float,
     defer_update: bool,
 ) -> tuple[Any, jax.Array]:
-    return cls.create(
+    return cls.init(
         config,
         action_dim,
         obs_shape,
@@ -298,7 +299,7 @@ def _create_tree(
     )
 
 
-def _create_qrc(
+def _init_qrc(
     cls: type[Any],
     config: Any,
     action_dim: int,
@@ -309,7 +310,7 @@ def _create_qrc(
     defer_update: bool,
 ) -> tuple[Any, jax.Array]:
     del defer_update
-    return cls.create(
+    return cls.init(
         config,
         action_dim,
         obs_shape,
@@ -334,7 +335,7 @@ ALGORITHM_SPECS: dict[AlgorithmName, AlgorithmSpec] = {
             "async_smdp_update_observing": UpdateObservingPPO,
         },
         build_config=load_ppo_config,
-        create_agent=_create_ppo,
+        create_agent=_init_ppo,
         discount_gamma=lambda cfg: float(cfg.gamma),
     ),
     "treeqn": AlgorithmSpec(
@@ -360,7 +361,7 @@ ALGORITHM_SPECS: dict[AlgorithmName, AlgorithmSpec] = {
             eps_end=0.01,
             eps_decay_steps=100_000,
         ),
-        create_agent=_create_tree,
+        create_agent=_init_tree,
         discount_gamma=lambda cfg: float(cfg.gamma),
     ),
     "treeac": AlgorithmSpec(
@@ -388,7 +389,7 @@ ALGORITHM_SPECS: dict[AlgorithmName, AlgorithmSpec] = {
             normalize_obs=True,
             scale_reward=True,
         ),
-        create_agent=_create_tree,
+        create_agent=_init_tree,
         discount_gamma=lambda cfg: float(cfg.gamma),
     ),
     "qrc": AlgorithmSpec(
@@ -412,7 +413,7 @@ ALGORITHM_SPECS: dict[AlgorithmName, AlgorithmSpec] = {
             normalize_obs=True,
             scale_reward=True,
         ),
-        create_agent=_create_qrc,
+        create_agent=_init_qrc,
         discount_gamma=lambda cfg: float(cfg.gamma),
     ),
     "qrc_spr": AlgorithmSpec(
@@ -437,7 +438,7 @@ ALGORITHM_SPECS: dict[AlgorithmName, AlgorithmSpec] = {
             normalize_obs=True,
             scale_reward=True,
         ),
-        create_agent=_create_qrc,
+        create_agent=_init_qrc,
         discount_gamma=lambda cfg: float(cfg.gamma),
     ),
     "streamq_spr": AlgorithmSpec(
@@ -462,7 +463,7 @@ ALGORITHM_SPECS: dict[AlgorithmName, AlgorithmSpec] = {
             normalize_obs=True,
             scale_reward=True,
         ),
-        create_agent=_create_qrc,
+        create_agent=_init_qrc,
         discount_gamma=lambda cfg: float(cfg.gamma),
     ),
 }
@@ -486,7 +487,7 @@ def _step_non_boundary_span(
     span_ticks: jax.Array,
     rng: jax.Array,
 ) -> Any:
-    """Advance SingleThreadedAgent timers across span_ticks with obs_ready=False (zero while_loop)."""
+    """Advance SingleThreaded timers across span_ticks with obs_ready=False (zero while_loop)."""
     rem = span_ticks
 
     # 1. Step any already-active blocking update timer across up to rem ticks.
@@ -554,7 +555,7 @@ def step_one_env_period(
     rng: jax.Array,
 ) -> tuple[Any, Any, EnvObservation, jax.Array, jax.Array, jax.Array, jax.Array, jax.Array]:
     """Execute one full env_step_ticks period and fold/commit the arriving boundary observation."""
-    env_period = jnp.int32(async_env.environment_step_per_ticks)
+    env_period = jnp.int32(async_env.agent_tick_rate)
     k_inf, k_env0, k_span, k_env1, k_commit = jax.random.split(rng, 5)
 
     # Part A: Tick 0 (inference/update step on already-committed boundary observation) + span ticks.
@@ -664,7 +665,7 @@ def _run_brg_group(
 
     def construct() -> dict[str, Any]:
         async_env = AsyncEnvironment(
-            raw_env, busy_action=0, environment_step_per_ticks=experiment.config.env_step_ticks
+            raw_env, environment_tick_rate=1, agent_tick_rate=experiment.config.env_step_ticks
         )
         initial_observation, environment_state = async_env.reset(experiment.next_key(), env_params)
         workload_ticks = _workload_ticks_for_spec(spec, experiment.config)
@@ -752,7 +753,7 @@ def _run_brg_group(
 
     for _ in experiment.steps(args.total_env_steps):
         async_env = AsyncEnvironment(
-            raw_env, busy_action=0, environment_step_per_ticks=experiment.config.env_step_ticks
+            raw_env, environment_tick_rate=1, agent_tick_rate=experiment.config.env_step_ticks
         )
         (
             agent,

@@ -49,8 +49,9 @@ for tick in range(num_ticks):
     ... = async_env.step(..., dt=1) # 1 tick
 ```
 
-By default, `dt` is set to zero to preserve the synchronised setting, this setting requires that either the environment waits for the agent, or, equivalently, the agent's computation is instantaneous.
-In our example, though, we set `dt` to take one tick:
+By default, `dt` is set to one to preserve the synchronised setting.
+Setting `dt` to zero means that either the environment waits for the agent, or, equivalently, the agent's computation is instantaneous.
+In our example, we set `dt` to take one tick:
 
 TODO: show the timeline plot but show the action landing and then the wait for the step. 
 

@@ -1,10 +1,11 @@
 """Pure-JAX asynchronous environment wrapper and asynchronous agent interface exports."""
 
+from interfaces import AgentAsyncInterface
+
 from async_rl.async_environment import AsyncEnvironment, AsyncEnvironmentState
-from async_rl.async_interface import AsyncAgent
 
 __all__ = [
-    "AsyncAgent",
+    "AgentAsyncInterface",
     "AsyncEnvironment",
     "AsyncEnvironmentState",
 ]

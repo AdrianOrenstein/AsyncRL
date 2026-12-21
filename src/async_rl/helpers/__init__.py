@@ -1,1 +1,1 @@
-"""Optional helpers for AsyncInterface."""
+"""Optional helpers for AgentAsyncInterface."""
