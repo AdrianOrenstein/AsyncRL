@@ -27,6 +27,7 @@ for step_index in range(num_steps):
     obs, env_state, reward, done, info = env.step(step_key, env_state, action, env_params)
 ```
 
+
 TODO: show the timeline but where we just see agent step. 
 
 ## The simulator can be given the time (in ticks) so that it can simulate these processing delays.
@@ -45,7 +46,7 @@ In the environment's step function, the optional kwarg `dt` is added to set the 
 ```python
 for tick in range(num_ticks):
     ... = agent.step(obs, rng)
-    ... = async_env.step(..., dt=1) # 1 tick.
+    ... = async_env.step(..., dt=1) # 1 tick
 ```
 
 By default, `dt` is set to zero to preserve the synchronised setting, this setting requires that either the environment waits for the agent, or, equivalently, the agent's computation is instantaneous.
@@ -63,92 +64,104 @@ for tick in range(num_ticks):
 
 TODO: show the timeline plot but now the action lands just in time.
 
-The agent can also step more frequently than the environment, but for this, we need to 
-This is what it looks like when the environment steps 3x faster than the agent can observe and select actions.
-TODO: show a timeline where agent_tick_rate=1, environment_tick_rate=3, so the environment is producing data 3x faster than the agent can step (process observation and select an action).
+## Using the timeline helper
+
+The agent consists of processes that take time to execute.
+
+A model-free agent has three main processes: 
+1. `perceive`: perceiving the world, converting its inputs into a compact representation.
+2. `act`: choosing an action, using the representation to select an action, this executes the policy.
+3. `learn`: learning from real experience, collecting a tuple containing an observation, the agent's action selection, the next observation, and the reward.
 
 
-This is when the agent is 
+TODO: insert functional common model
 
 
-
-
-To simulate a more complex workload, we can first annotate the workload of our agent, and then pass that into the environment step as so:
-
-### Using the AsyncEnvironment
-
+We include a helper called `timeline` that visualises a workload for you. 
+You pass in a dictionary containing whether a process is running or not, as well as other kwargs to visualise more information over the timeline.
 ```python
-import gymnax
-import jax
-import jax.numpy as jnp
-from async_rl import AsyncEnvironment
+agent_processing_time = 2
 
-cartpole, env_config = gymnax.make("CartPole-v1")
-env = AsyncEnvironment(
-    cartpole,
-    agent_processing_delay_in_ticks=2,
-    environment_step_per_ticks=1,
-)
+async_env = AsyncEnvironment(cartpole, environment_tick_rate=1, agent_tick_rate=agent_processing_time)
+obs, env_state = async_env.reset(reset_key, env_params)
 
-reset_key, step_key = jax.random.split(jax.random.key(0))
-obs, interface_state = env.reset(reset_key, env_config)
-obs, interface_state, reward, done, info = env.step(step_key, interface_state, jnp.int32(0), env_config)
+for step_index in range(num_steps):
+    agent, action, metrics, rng = agent.step(obs, rng)
+    obs, env_state, reward, done, info = async_env.step(
+        step_key, env_state, action, env_params, dt=agent_processing_time
+    )
+    timeline({"agent_step": True}, dt=agent_processing_time, info=info)
+
+timeline.plot("timeline.pdf")
 ```
 
-### Simulating a single-threaded agent
+TODO: render timeline
 
-Agents are made processes, one responsible for each of the following: perception, acting, learning, and planning.
-Using the AsyncAgent base class, you call the respective parts of your algorithm using these methods, and optionally, others if you like.
-Write down the execution of the agent under the agent step method.
 
-Simulation requires that the schedule method is implemented, where it runs the simulator at each tick. 
+## Simulating single-threaded and multi-threaded agents
+
+The simulator only defines the resolution of time, via changing the tick rate of the agent and the environment.
+Defining the agent's workload, and how that is executed over time (ticks) is up to the user. 
+
+We provide a number of prototypical examples that orchestrate the agent processing asynchronously over time.
+While initially this lets the agent interface with the AsynchronousEnvironment, where this setting is simulated, the orchestration code is also needed for the real setting.
+We provide a number of examples as `Mixins` on the `AsyncAgentInterface` class. 
+
+It is most common for agents to be defined as a single-threaded blocking workload, where the agent waits until new data arrives:
+
+TODO: Show this timeline
+
+With the `SingleThreadedNonBlocking` mixin, shown below, we invoke the agent's update immediately after acting, using the idle time in the previous diagram:
+
+TODO: less wasted time
+
+A common way to deal with delays is to execute the agent across more computational resources, such as a CPU and GPU, so we can simulate the following dual-process workload:
+
+TODO: Don't name the axes CPU and GPU, something else. 
+
+In a multi-process scenario, it is important to develop algorithms that handle issues commonly studied in the asynchronous setting (i.e., studied in distributed systems), and so we show that an update can arrive late:
+
+TODO: timeline 
+
+We can also see that a transition is unintentionally generated that is off-policy, which is detected due to separating: functions, data, and scheduling.
+
+`AgentAsyncInterface` adds per-process timing, reusable agent designs, XLA tick pricing, and automatic timeline flags on top of `AsyncEnvironment`.
+We provide a number of example methods, like `perceive`, `act`, `learn`, and `planning`.
+
+In the `src/algs/` folder, we provide a number of model-free and model-based methods, and separate their 
+
 
 ```python
-class AsyncAgent(Agent):
-    ...
+from algs.ppo import AsyncPPO
 
-    def perceive(self, observation) -> "hidden_representation":
-        return nn.CNN(observation)
+async_env = AsyncEnvironment(cartpole, environment_tick_rate=1, agent_tick_rate=4)
+obs, env_state = async_env.reset(reset_key, env_params)
+reward, done, info = 0.0, False, {"obs_ready": True}
 
-    def act(self, hidden_representation) -> "action":
-        return nn.MLP(hidden_representation)
+agent, rng = AsyncPPO.init(config, action_dim, obs.shape, rng)
 
-    def step(self, observation) -> "action":
-        hidden_representation = self.perceive(observation)
-        action = self.act(hidden_representation)
-        return action
+for tick in range(num_ticks):
+    agent, action, dt, metrics, rng = agent.step(obs, reward, done, info, rng)
+    obs, env_state, reward, done, info = async_env.step(step_key, env_state, action, env_params, dt=dt)
+    timeline(
+        {
+            "perceive": agent.perceive.active,
+            "act": agent.act.active,
+            "update": agent.background_plan.active,
+        },
+        dt=dt,
+        info=info,
+    )
+
+timeline.plot("timeline.pdf")
 ```
 
+Model-based agents model interaction with the agent and the environment. 
+For example, a model can help to select an actions at decision time (a.k.a., search or decision-time planning).
+Additionally, a model can store experiences used for updating the agent, it is common to use a non-parameterised model (a.k.a., experience replay buffers) which only return actual experience, or a parameterised model when generalisation is desired (a.k.a. a generative model). 
+It is common to fold the non-parameterised model into the model-free agent's learning step to generalise learning from one tuple of experience to a buffer containing experiences. 
+And so, the processes we add to model-based methods are:
+1. `(decision-time) planning`: improve the policy's selection over actions at decision time.
+2. `(background) planning`: performing policy improvement, e.g., updating the policies parameters. 
 
-### Vectorising over experiments (delays and seeds)
-
-```python
-import gymnax
-import jax
-import jax.numpy as jnp
-from async_rl import AsyncEnvironment
-
-cartpole, env_config = gymnax.make("CartPole-v1")
-
-
-def rollout(delay: jax.Array, seed: jax.Array, num_steps: int = 100) -> jax.Array:
-    env = AsyncEnvironment(cartpole, agent_processing_delay_in_ticks=delay)
-    reset_key, step_key = jax.random.split(jax.random.key(seed))
-    _, interface_state = env.reset(reset_key, env_config)
-
-    def step_once(interface_state, key):
-        act_key, env_key = jax.random.split(key)
-        action = jax.random.randint(act_key, (), 0, 2, dtype=jnp.int32)
-        _, interface_state, _, _, info = env.step(env_key, interface_state, action, env_config)
-        return interface_state, info["undiscounted_reward"]
-
-    _, rewards = jax.lax.scan(step_once, interface_state, jax.random.split(step_key, num_steps))
-    return rewards.sum()
-
-
-delays = jnp.array([0, 1, 2, 4, 8], dtype=jnp.int32)
-seeds = jnp.arange(32, dtype=jnp.int32)
-
-sweep = jax.jit(jax.vmap(jax.vmap(rollout, in_axes=(None, 0)), in_axes=(0, None)))
-total_rewards = sweep(delays, seeds)  # shape: (5, 32)
-```
+TODO: timeline of a model-based agent. Maybe put everything except for background planning on the main thread, then background planning eventually updates perception, decision-time planning, and the policy or whatever we called it.
