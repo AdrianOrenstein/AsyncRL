@@ -1,6 +1,5 @@
 # Asynchronous Reinforcement Learning
 
-
 ## Wrap the environment
 
 ```python
@@ -28,7 +27,7 @@ for step_index in range(num_steps):
 ```
 
 
-TODO: show the timeline but where we just see agent step. 
+![Synchronous agent-environment loop](imgs/sync_agent_step.svg)
 
 ## The simulator can be given the time (in ticks) so that it can simulate these processing delays.
 
@@ -53,7 +52,7 @@ By default, `dt` is set to one to preserve the synchronised setting.
 Setting `dt` to zero means that either the environment waits for the agent, or, equivalently, the agent's computation is instantaneous.
 In our example, we set `dt` to take one tick:
 
-TODO: show the timeline plot but show the action landing and then the wait for the step. 
+![Processing time dt = 1 tick with action wait](imgs/dt1_action_wait.svg)
 
 
 If we want to simulate that the agent took longer to process:
@@ -63,7 +62,7 @@ for tick in range(num_ticks):
     ... = async_env.step(..., dt=agent_process_and_act_dt)
 ```
 
-TODO: show the timeline plot but now the action lands just in time.
+![Processing time dt = 2 ticks arriving just in time](imgs/dt2_just_in_time.svg)
 
 ## Using the timeline helper
 
@@ -75,28 +74,32 @@ A model-free agent has three main processes:
 3. `learn`: learning from real experience, collecting a tuple containing an observation, the agent's action selection, the next observation, and the reward.
 
 
-TODO: insert functional common model
+![Functional Common Model of an Agent](imgs/functional_common_model_of_an_agent.svg)
 
 
 We include a helper called `timeline` that visualises a workload for you. 
 You pass in a dictionary containing whether a process is running or not, as well as other kwargs to visualise more information over the timeline.
 ```python
-agent_processing_time = 2
+env_step_ticks = 10
+process_ranges = {
+    "perceive": (0, 3),
+    "act": (3, 5),
+    "learn": (5, 7),
+}
 
-async_env = AsyncEnvironment(cartpole, environment_tick_rate=1, agent_tick_rate=agent_processing_time)
+async_env = AsyncEnvironment(cartpole, environment_tick_rate=1, agent_tick_rate=env_step_ticks)
 obs, env_state = async_env.reset(reset_key, env_params)
+timeline = Timeline(step_duration=2)
 
 for step_index in range(num_steps):
     agent, action, metrics, rng = agent.step(obs, rng)
-    obs, env_state, reward, done, info = async_env.step(
-        step_key, env_state, action, env_params, dt=agent_processing_time
-    )
-    timeline({"agent_step": True}, dt=agent_processing_time, info=info)
+    obs, env_state, reward, done, info = async_env.step(step_key, env_state, action, env_params, dt=env_step_ticks)
+    timeline(process_ranges, dt=env_step_ticks, info=info)
 
 timeline.plot("timeline.pdf")
 ```
 
-TODO: render timeline
+![Timeline helper output](imgs/timeline_helper_example.svg)
 
 
 ## Simulating single-threaded and multi-threaded agents
@@ -110,19 +113,19 @@ We provide a number of examples as `Mixins` on the `AsyncAgentInterface` class.
 
 It is most common for agents to be defined as a single-threaded blocking workload, where the agent waits until new data arrives:
 
-TODO: Show this timeline
+![Single-threaded blocking timeline](imgs/single_threaded_blocking.svg)
 
 With the `SingleThreadedNonBlocking` mixin, shown below, we invoke the agent's update immediately after acting, using the idle time in the previous diagram:
 
-TODO: less wasted time
+![Single-threaded non-blocking timeline](imgs/single_threaded_non_blocking.svg)
 
 A common way to deal with delays is to execute the agent across more computational resources, such as a CPU and GPU, so we can simulate the following dual-process workload:
 
-TODO: Don't name the axes CPU and GPU, something else. 
+![Dual-process Policy and Learner timeline](imgs/dual_process.svg)
 
 In a multi-process scenario, it is important to develop algorithms that handle issues commonly studied in the asynchronous setting (i.e., studied in distributed systems), and so we show that an update can arrive late:
 
-TODO: timeline 
+![Dual-process with late weight update](imgs/late_update_off_policy.svg)
 
 We can also see that a transition is unintentionally generated that is off-policy, which is detected due to separating: functions, data, and scheduling.
 
@@ -165,4 +168,4 @@ And so, the processes we add to model-based methods are:
 1. `(decision-time) planning`: improve the policy's selection over actions at decision time.
 2. `(background) planning`: performing policy improvement, e.g., updating the policies parameters. 
 
-TODO: timeline of a model-based agent. Maybe put everything except for background planning on the main thread, then background planning eventually updates perception, decision-time planning, and the policy or whatever we called it.
+![Model-based agent timeline with Main and Background planning](imgs/model_based_agent.svg)
