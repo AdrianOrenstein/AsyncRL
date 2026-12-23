@@ -1,15 +1,3 @@
-"""Deterministic XLA cost estimation helpers kept separate from AgentAsyncInterface.
-
-XLA exposes three deterministic hardware-aware signals on compiled executables
-for future analytical roofline modeling without noisy wall-clock timing:
-- Fused kernel count: sequential execution depth (parallel batch work fuses).
-- Bytes accessed: memory bandwidth traffic.
-- FLOPs: total serial arithmetic work.
-
-By default, estimate_annotation_ticks uses fused kernel count as a fast
-parallel-aware heuristic for relative annotation tick costs.
-"""
-
 from __future__ import annotations
 
 from collections.abc import Callable
@@ -79,3 +67,38 @@ def estimate_annotation_ticks(
         for name, count in raw_costs.items()
     }
     return relative_ticks, raw_costs
+
+
+def estimate_ticks(
+    agent: Any,
+    sample_observation: Any,
+    rng: jax.Array,
+    metric: Literal["kernels", "bytes", "flops"] = "kernels",
+) -> Any:
+    """Compile each agent method individually outside jit and store relative integer ticks on agent.timers."""
+    import jax.numpy as jnp
+    from interfaces import TimedMethod
+
+    if hasattr(agent, "_tick_pricing_calls"):
+        named_calls = agent._tick_pricing_calls(sample_observation, rng)
+    else:
+        next_agent, sample_agent_state = agent.perceive(sample_observation)
+        agent_class = type(agent)
+        named_calls = {
+            "perceive": (agent_class.perceive, (agent, sample_observation)),
+            "learn": (agent_class.learn, (next_agent, sample_agent_state, sample_observation, rng)),
+            "background_plan": (agent_class.background_plan, (next_agent, rng)),
+            "decision_time_plan": (agent_class.decision_time_plan, (next_agent, sample_agent_state, rng)),
+            "act": (agent_class.act, (next_agent, sample_agent_state, rng)),
+        }
+    relative_ticks, _ = estimate_annotation_ticks(named_calls, metric=metric)
+    if agent.timers:
+        updated_timers = {
+            name: timer.replace(default_ticks=jnp.int32(relative_ticks[name]))
+            for name, timer in agent.timers.items()
+        }
+    else:
+        updated_timers = {
+            name: TimedMethod.init(jnp.int32(0), default_ticks=ticks) for name, ticks in relative_ticks.items()
+        }
+    return agent.replace(timers=updated_timers)

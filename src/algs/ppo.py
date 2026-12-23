@@ -1,44 +1,191 @@
-"""Synchronous, asynchronous, Semi-MDP, update-observing, and multi-scenario PPO."""
-
 from __future__ import annotations
 
 import math
 from collections.abc import Callable
-from typing import Any, ClassVar, Literal, NamedTuple
+from functools import partial
+from typing import Any, ClassVar, NamedTuple
 
+import distrax
+import flax.linen as nn
 import jax
 import jax.numpy as jnp
 import optax
-from async_rl.helpers.cost_helpers import estimate_annotation_ticks
 from flax import struct
+from flax.linen.initializers import constant, orthogonal
 from flax.training.train_state import TrainState
-from interfaces import AgentAsyncInterface
-from sim.sim import EnvObservation, EnvTransition, TimedMethod, timed_method
-from src.algorithms.agent import Agent as JaxRefAgent
-from src.networks.ppo_networks import (
-    Actor,
-    PPOVCritic,
-    SharedActorCritic,
-    SimBaPPOActor,
-    SimBaPPOCritic,
-)
-from src.utils.replay_buffer import ReplayBuffer
-from src.utils.running_stats import default_float
-
-from algs.agent_designs import (
-    MultiThreadedPerceiveAndUpdate,
-    ObserveUpdate,
-    SemiMDP,
-    SingleThreaded,
-    SingleThreadedNonBlocking,
-    SingleThreadedNonBlockingDrop,
-    SingleThreadedRescheduled,
-    SingleThreadedStaleObs,
+from interfaces import (
+    AgentAsyncInterface,
+    EnvTransition,
+    TimedMethod,
     accumulate_discounted_reward,
     replace_missed_interaction,
 )
+from interfaces.async_interface import _compose_designs
 
 METRIC_NAMES = ("policy_loss", "value_loss", "entropy", "approx_kl")
+
+
+def default_float() -> Any:
+    """Return JAX's canonical float dtype."""
+    return jax.dtypes.canonicalize_dtype(jnp.float64)
+
+
+class SyncAgent(NamedTuple):
+    """Synchronous reference agent bundle mirroring init_state, step, update, and metric_names."""
+
+    init_state: Callable[..., Any]
+    step: Callable[..., Any]
+    update: Callable[..., Any]
+    metric_names: tuple[str, ...]
+
+
+@struct.dataclass
+class NetworkConfig:
+    """MLP or Young-and-Tian MinAtar CNN configuration for PPO actor and critic networks."""
+
+    hiddens: tuple[int, ...] = (64, 64)
+    act_fn: str = "tanh"
+    kernel_scale: float = math.sqrt(2.0)
+    pre_act_norm: bool = False
+    ln_learnable: bool = False
+    conv_image_shape: tuple[int, int, int] | None = None
+    conv_features: int = 16
+    conv_kernel_size: tuple[int, int] = (3, 3)
+    conv_strides: tuple[int, int] = (1, 1)
+
+
+@struct.dataclass
+class PPOConfig:
+    """Hyperparameters for synchronous and asynchronous PPO."""
+
+    gamma: float = 0.99
+    gae_lambda: float = 0.95
+    actor_lr: float = 3e-4
+    critic_lr: float = 3e-4
+    rollout_steps: int = 128
+    epochs: int = 4
+    num_mini_batch: int = 4
+    seq_len_in_minibatch: int = 1
+    clip_eps: float = 0.2
+    entropy_coef: float = 0.01
+    vf_coef: float = 0.5
+    gradient_clipping: bool = True
+    max_grad_norm: float = 0.5
+    shared_encoder: bool = False
+    actor_head_init_scale: float = 0.01
+    actor_network_config: NetworkConfig = struct.field(default_factory=NetworkConfig)
+    critic_network_config: NetworkConfig = struct.field(default_factory=NetworkConfig)
+
+
+def _mlp_forward(x: jax.Array, cfg: NetworkConfig) -> jax.Array:
+    act = nn.tanh if cfg.act_fn == "tanh" else nn.relu
+    kernel_init = orthogonal(cfg.kernel_scale)
+    if cfg.conv_image_shape is not None:
+        height, width, channels = cfg.conv_image_shape
+        image_dim = height * width * channels
+        batch_shape = x.shape[:-1]
+        image = x[..., :image_dim].reshape((*batch_shape, height, width, channels))
+        conv_out = nn.Conv(
+            features=cfg.conv_features,
+            kernel_size=cfg.conv_kernel_size,
+            strides=cfg.conv_strides,
+            padding="VALID",
+            kernel_init=kernel_init,
+            bias_init=nn.initializers.zeros,
+        )(image)
+        conv_flat = act(conv_out).reshape((*batch_shape, -1))
+        extra_features = x[..., image_dim:]
+        x = jnp.concatenate([conv_flat, extra_features], axis=-1) if extra_features.shape[-1] > 0 else conv_flat
+    for size in cfg.hiddens:
+        x = nn.Dense(size, kernel_init=kernel_init, bias_init=nn.initializers.zeros)(x)
+        if cfg.pre_act_norm:
+            x = nn.LayerNorm(use_scale=cfg.ln_learnable, use_bias=cfg.ln_learnable)(x)
+        x = act(x)
+    return x
+
+
+class Actor(nn.Module):
+    """Categorical policy (discrete) or diagonal-Gaussian policy (continuous)."""
+
+    action_dim: int
+    network_config: NetworkConfig
+    kernel_init_last: Callable[..., Any] = orthogonal(0.01)
+    cont: bool = False
+
+    @nn.compact
+    def __call__(self, x: jax.Array) -> distrax.Distribution:
+        """Map observations to an action distribution."""
+        features = _mlp_forward(x, self.network_config)
+        actor_mean = nn.Dense(self.action_dim, kernel_init=self.kernel_init_last, bias_init=constant(0.0))(features)
+        if self.cont:
+            actor_logstd = self.param("log_std", nn.initializers.zeros, (self.action_dim,))
+            return distrax.MultivariateNormalDiag(actor_mean, jnp.exp(actor_logstd))
+        return distrax.Categorical(logits=actor_mean)
+
+
+class PPOVCritic(nn.Module):
+    """Value critic V(s)."""
+
+    network_config: NetworkConfig
+    kernel_init_last: Callable[..., Any] = orthogonal(1.0)
+
+    @nn.compact
+    def __call__(self, x: jax.Array) -> jax.Array:
+        """Map observations to scalar state-value estimates."""
+        features = _mlp_forward(x, self.network_config)
+        critic = nn.Dense(1, kernel_init=self.kernel_init_last, bias_init=constant(0.0))(features)
+        return jnp.squeeze(critic, axis=-1)
+
+
+class SharedActorCritic(nn.Module):
+    """Shared-trunk actor-critic network."""
+
+    network_config: NetworkConfig
+    action_dim: int
+    cont: bool = False
+    actor_head_init_scale: float = 0.01
+
+    @nn.compact
+    def __call__(self, x: jax.Array) -> tuple[distrax.Distribution, jax.Array]:
+        """Map observations to (policy_distribution, state_value)."""
+        features = _mlp_forward(x, self.network_config)
+        actor_mean = nn.Dense(
+            self.action_dim, kernel_init=orthogonal(self.actor_head_init_scale), bias_init=constant(0.0)
+        )(features)
+        value = nn.Dense(1, kernel_init=orthogonal(1.0), bias_init=constant(0.0))(features)
+        if self.cont:
+            actor_logstd = self.param("log_std", nn.initializers.zeros, (self.action_dim,))
+            pi: distrax.Distribution = distrax.MultivariateNormalDiag(actor_mean, jnp.exp(actor_logstd))
+        else:
+            pi = distrax.Categorical(logits=actor_mean)
+        return pi, jnp.squeeze(value, axis=-1)
+
+
+class ReplayBuffer:
+    """Fixed-capacity circular PyTree rollout buffer."""
+
+    def __init__(self, buffer_size: int, dummy_items: tuple[Any, ...]) -> None:
+        """Store buffer capacity and prototype leaf shapes for initialize."""
+        self.buffer_size = buffer_size
+        self.dummy_items = dummy_items
+
+    @partial(jax.jit, static_argnums=(0,))
+    def initialize(self) -> tuple[int, bool, Any]:
+        """Allocate zero-filled arrays matching dummy_items along the buffer_size axis."""
+        buffers = jax.tree_util.tree_map(
+            lambda x: jnp.zeros_like(jnp.repeat(jnp.expand_dims(x, 0), self.buffer_size, axis=0)),
+            self.dummy_items,
+        )
+        return (0, False, buffers)
+
+    @partial(jax.jit, static_argnums=(0,))
+    def add(self, state: tuple[Any, Any, Any], *args: Any) -> tuple[Any, Any, Any]:
+        """Write one transition tuple at location and wrap location modulo buffer_size."""
+        location, full, buffers = state
+        buffers = jax.tree_util.tree_map(lambda x, y: x.at[location].set(y), buffers, tuple(args))
+        full = jnp.where(location + 1 >= self.buffer_size, True, full)
+        location = (location + 1) % self.buffer_size
+        return (location, full, buffers)
 
 
 class Transition(NamedTuple):
@@ -89,12 +236,11 @@ def init_agent_state(
         return optax.adam(lr, eps=1e-5)
 
     if getattr(agent_config, "shared_encoder", False):
-        simba = getattr(actor_net_config, "net_arch", "mlp") == "simba"
         network = SharedActorCritic(
             network_config=actor_net_config,
             action_dim=action_dim,
             cont=continuous,
-            actor_head_init_scale=getattr(agent_config, "actor_head_init_scale", 1.0e-6 if simba else 0.01),
+            actor_head_init_scale=getattr(agent_config, "actor_head_init_scale", 0.01),
         )
         rng, net_rng = jax.random.split(rng)
         actor_train_state = TrainState.create(
@@ -104,26 +250,12 @@ def init_agent_state(
         )
         critic_train_state = None
     else:
-        if getattr(actor_net_config, "net_arch", "mlp") == "simba":
-            initial_std = getattr(agent_config, "initial_std", 0.5)
-            actor_network = SimBaPPOActor(
-                network_config=actor_net_config,
-                action_dim=action_dim,
-                cont=continuous,
-                head_init_scale=getattr(agent_config, "actor_head_init_scale", 1.0e-6),
-                std_shift=math.log(math.exp(initial_std) - 1),
-            )
-        else:
-            actor_network = Actor(
-                action_dim=action_dim,
-                network_config=actor_net_config,
-                cont=continuous,
-            )
-        critic_net_config = agent_config.critic_network_config
-        if getattr(critic_net_config, "net_arch", "mlp") == "simba":
-            critic_network = SimBaPPOCritic(network_config=critic_net_config)
-        else:
-            critic_network = PPOVCritic(network_config=critic_net_config)
+        actor_network = Actor(
+            action_dim=action_dim,
+            network_config=actor_net_config,
+            cont=continuous,
+        )
+        critic_network = PPOVCritic(network_config=agent_config.critic_network_config)
 
         rng, actor_rng, critic_rng = jax.random.split(rng, 3)
         actor_train_state = TrainState.create(
@@ -235,6 +367,39 @@ def calculate_gae(traj_batch, next_values, gamma, gae_lambda):
         unroll=16,
     )
     return advantages, advantages + traj_batch.value
+
+
+def calculate_semi_mdp_gae(
+    trajectory_batch: Any,
+    next_values: jax.Array,
+    discount_factor: float | jax.Array,
+    trace_decay: float | jax.Array,
+    durations: jax.Array,
+) -> tuple[jax.Array, jax.Array]:
+    """Compute generalized advantage estimates with per-transition discount_factor**duration."""
+
+    def _accumulate_advantage(
+        running_advantage: jax.Array,
+        step_tuple: tuple[Any, jax.Array, jax.Array],
+    ) -> tuple[jax.Array, jax.Array]:
+        transition, next_value, duration = step_tuple
+        step_discount = jnp.float32(discount_factor) ** duration.astype(jnp.float32)
+        temporal_difference_error = (
+            transition.reward + step_discount * next_value * (1 - transition.terminated) - transition.value
+        )
+        running_advantage = (
+            temporal_difference_error + step_discount * trace_decay * (1 - transition.done) * running_advantage
+        )
+        return running_advantage, running_advantage
+
+    _, advantages = jax.lax.scan(
+        _accumulate_advantage,
+        jnp.zeros(()),
+        (trajectory_batch, next_values, durations),
+        reverse=True,
+        unroll=16,
+    )
+    return advantages, advantages + trajectory_batch.value
 
 
 def create_minibatches(config, batch, rng):
@@ -382,21 +547,33 @@ def update_step(agent_state: AgentState, transition, t, rng, gae_fn=calculate_ga
     return new_agent_state, metrics, rng
 
 
-PPOAgent = JaxRefAgent(init_agent_state, agent_step, jax.jit(update_step, static_argnames=("gae_fn",)), METRIC_NAMES)
+PPOAgent = SyncAgent(init_agent_state, agent_step, jax.jit(update_step, static_argnames=("gae_fn",)), METRIC_NAMES)
 
 
 @struct.dataclass
 class PPOBase(AgentAsyncInterface):
-    """PPO algorithm hooks on AgentAsyncInterface, independent of any execution schedule."""
+    """PPO algorithm on AgentAsyncInterface, storing live network parameters inside the learn countdown."""
 
     metric_names: ClassVar[tuple[str, ...]] = METRIC_NAMES
 
-    ppo: AgentState = struct.field(kw_only=True)
-    advantage_fn: Callable[..., tuple[jax.Array, jax.Array]] = struct.field(
-        pytree_node=False, kw_only=True, default=calculate_gae
-    )
-    include_duration: bool = struct.field(pytree_node=False, kw_only=True, default=False)
+    agent_config: Any = struct.field(pytree_node=False, kw_only=True)
+    actor_train_state: TrainState = struct.field(kw_only=True)
+    critic_train_state: TrainState | None = struct.field(kw_only=True)
+    buffer_state: Any = struct.field(kw_only=True)
+    buffer: Any = struct.field(pytree_node=False, kw_only=True)
     defer_update: bool = struct.field(pytree_node=False, kw_only=True, default=False)
+
+    @property
+    def ppo(self) -> AgentState:
+        """Assemble the live AgentState from the learn countdown parameters, optimizer state, and rollout buffer."""
+        actor_params, critic_params, actor_step, critic_step = self.timers["learn"].value
+        actor_ts = self.actor_train_state.replace(params=actor_params, step=actor_step)
+        critic_ts = (
+            None
+            if self.critic_train_state is None
+            else self.critic_train_state.replace(params=critic_params, step=critic_step)
+        )
+        return AgentState(self.agent_config, actor_ts, critic_ts, self.buffer_state, self.buffer)
 
     @property
     def previous_value_and_log_prob(self) -> tuple[jax.Array, jax.Array]:
@@ -405,7 +582,20 @@ class PPOBase(AgentAsyncInterface):
 
     @classmethod
     def _extra_dummy_items(cls) -> tuple[jax.Array, ...]:
-        return ()
+        return (jnp.ones((), dtype=jnp.int32),) if cls.use_semi_mdp else ()
+
+    @classmethod
+    def _update_period_from_config(cls, config: Any) -> int:
+        return int(config.rollout_steps)
+
+    def _update_period(self) -> int:
+        return int(self.agent_config.rollout_steps)
+
+    def _schedule_cursor(self) -> jax.Array:
+        return self.buffer_state[0]
+
+    def _gae_fn(self) -> Callable[..., tuple[jax.Array, jax.Array]]:
+        return calculate_semi_mdp_gae if self.use_semi_mdp else calculate_gae
 
     @classmethod
     def _encoded_observation_shape(cls, agent_config: Any, obs_shape: tuple[int, ...]) -> tuple[int, ...]:
@@ -417,12 +607,18 @@ class PPOBase(AgentAsyncInterface):
         cls,
         agent_config: Any,
         action_dim: int,
-        continuous: bool,
         obs_shape: tuple[int, ...],
         rng: jax.Array,
+        continuous: bool = False,
+        *,
+        designs: tuple[type[AgentAsyncInterface], ...] = (),
         **kwargs: Any,
     ) -> tuple[PPOBase, jax.Array]:
-        """Initialize PPOBase (or any schedule subclass) and its perceive, act, and background_plan timers."""
+        """Initialize PPOBase (optionally composing designs) and its perceive, act, and learn timers."""
+        if designs:
+            return _compose_designs(cls, tuple(designs)).init(
+                agent_config, action_dim, obs_shape, rng, continuous=continuous, **kwargs
+            )
         encoded_shape = cls._encoded_observation_shape(agent_config, obs_shape)
         ppo_state, rng = init_agent_state(
             agent_config, action_dim, continuous, encoded_shape, rng, extra_dummy_items=cls._extra_dummy_items()
@@ -432,37 +628,37 @@ class PPOBase(AgentAsyncInterface):
         zero_action = jnp.zeros((action_dim,), dtype=jnp.float32) if continuous else jnp.zeros((), dtype=jnp.int32)
         zero_value_and_log_prob = (jnp.float32(0.0), jnp.float32(0.0))
         zero_decision = (zero_action, zero_value_and_log_prob)
-        initial_weights = (ppo_state.actor_train_state, ppo_state.critic_train_state)
+        initial_params = (
+            ppo_state.actor_train_state.params,
+            None if ppo_state.critic_train_state is None else ppo_state.critic_train_state.params,
+            ppo_state.actor_train_state.step,
+            None if ppo_state.critic_train_state is None else ppo_state.critic_train_state.step,
+        )
+        # Keep only optimizer state on the learner train states so timers["learn"] delays params without copying Adam buffers.
+        actor_opt_holder = ppo_state.actor_train_state.replace(params=None)
+        critic_opt_holder = (
+            None if ppo_state.critic_train_state is None else ppo_state.critic_train_state.replace(params=None)
+        )
 
         raw_workload = kwargs.pop("workload_ticks", None) or {}
         timers = {
             "perceive": TimedMethod.init(zero_agent_state, raw_workload.get("perceive", 0)),
             "act": TimedMethod.init(zero_decision, raw_workload.get("act", 0)),
-            "background_plan": TimedMethod.init(initial_weights, raw_workload.get("background_plan", 0)),
+            "learn": TimedMethod.init(initial_params, raw_workload.get("learn", 0)),
         }
 
         agent = cls(
-            ppo=ppo_state,
+            agent_config=ppo_state.agent_config,
+            actor_train_state=actor_opt_holder,
+            critic_train_state=critic_opt_holder,
+            buffer_state=ppo_state.buffer_state,
+            buffer=ppo_state.buffer,
             timers=timers,
             previous_agent_state=zero_agent_state,
             previous_decision=zero_decision,
-            has_previous=jnp.bool_(False),
-            pending_reward=jnp.float32(0.0),
-            pending_terminated=jnp.bool_(False),
-            pending_truncated=jnp.bool_(False),
-            pending_duration=jnp.int32(0),
             **kwargs,
         )
         return agent, rng
-
-    def _action_from_decision(self, decision: Any) -> jax.Array:
-        return decision[0]
-
-    def _empty_learn_metrics(self) -> jax.Array:
-        return jnp.full((len(METRIC_NAMES),), jnp.nan)
-
-    def _empty_plan_metrics(self) -> jax.Array:
-        return jnp.full((len(METRIC_NAMES),), jnp.nan)
 
     def _encode_observation(self, environment_observation: jax.Array) -> jax.Array:
         return jnp.asarray(environment_observation, dtype=jnp.float32)
@@ -470,39 +666,29 @@ class PPOBase(AgentAsyncInterface):
     def _encode_next_observation(self, environment_observation: jax.Array) -> jax.Array:
         return self._encode_observation(environment_observation)
 
-    @timed_method
-    def perceive(self, observation: EnvObservation) -> tuple[PPOBase, jax.Array]:
+    def perceive(self, observation: jax.Array) -> tuple[PPOBase, jax.Array]:
         """Construct agent_state from the environment observation."""
-        return self, self._encode_observation(observation.observation)
+        return self, self._encode_observation(observation)
 
-    @timed_method
     def act(
         self,
         agent_state: jax.Array,
         rng: jax.Array,
     ) -> tuple[PPOBase, tuple[jax.Array, tuple[jax.Array, jax.Array]], jax.Array]:
         """Sample an action and (value, log_prob) from the PPO policy."""
-        next_ppo, action, rng, value_and_log_prob = agent_step(self.ppo, agent_state, jnp.int32(0), rng)
-        return self.replace(ppo=next_ppo), (action, value_and_log_prob), rng
+        _, action, rng, value_and_log_prob = agent_step(self.ppo, agent_state, jnp.int32(0), rng)
+        return self, (action, value_and_log_prob), rng
 
-    def _install_background_plan(self) -> PPOBase:
-        actor_train_state, critic_train_state = self.background_plan.value
-        promoted_ppo = self.ppo.replace(
-            actor_train_state=actor_train_state,
-            critic_train_state=critic_train_state,
-        )
-        return self.replace(ppo=promoted_ppo)
-
-    def _commit_transition(
+    def learn(
         self,
-        observation: EnvObservation,
+        agent_state: jax.Array,
+        observation: jax.Array,
         rng: jax.Array,
-    ) -> tuple[PPOBase, jax.Array, jax.Array, jax.Array]:
-        """Append one completed transition to the PPO buffer and start background_plan when full."""
-        nan_metrics = self._empty_plan_metrics()
-        encoded_next = self._encode_next_observation(observation.observation)
+    ) -> tuple[PPOBase, jax.Array, jax.Array]:
+        """Append one transition to the rollout buffer and update weights when the buffer fills."""
+        encoded_next = self._encode_next_observation(observation)
         base_transition = (
-            self.previous_agent_state,
+            agent_state,
             self.previous_action,
             encoded_next,
             self.pending_reward,
@@ -510,71 +696,77 @@ class PPOBase(AgentAsyncInterface):
             self.pending_truncated,
             self.previous_value_and_log_prob,
         )
-        transition = (*base_transition, self.pending_duration) if self.include_duration else base_transition
+        transition = (*base_transition, self.pending_duration) if self.use_semi_mdp else base_transition
+        buffer_state, rollout_full = append_transition(self.ppo, transition)
+        updated = self.replace(buffer_state=buffer_state)
+        nan_metrics = self._empty_metrics()
         if self.defer_update:
-            buffer_state, rollout_full = append_transition(self.ppo, transition)
-            current_weights = (self.ppo.actor_train_state, self.ppo.critic_train_state)
-            next_ppo = self.ppo.replace(buffer_state=buffer_state)
+            timer = updated.timers["learn"]
+            next_ticks = jnp.where(rollout_full, jnp.maximum(jnp.int32(0), timer.default_ticks), timer.ticks_left)
+            next_active = jnp.where(rollout_full, jnp.bool_(False), timer.active)
+            next_discarded = jnp.where(rollout_full, jnp.bool_(False), timer.discarded)
+            agent = updated._set_timer(
+                "learn", timer.replace(ticks_left=next_ticks, active=next_active, discarded=next_discarded)
+            ).replace(has_previous=jnp.where(rollout_full, jnp.bool_(False), updated.has_previous))
+            return agent, nan_metrics, rng
 
-            def _start_timer_only(target: PPOBase) -> PPOBase:
-                started = target.replace(ppo=next_ppo).background_plan.start(current_weights)
-                return started.replace(has_previous=jnp.bool_(False))
-
-            def _append_only(target: PPOBase) -> PPOBase:
-                return target.replace(ppo=next_ppo)
-
-            agent = jax.lax.cond(rollout_full, _start_timer_only, _append_only, self)
-            return agent, nan_metrics, nan_metrics, rng
-
-        updated_ppo, metrics, rng = update_step(
-            self.ppo, transition, jnp.int32(0), rng, gae_fn=self.advantage_fn
-        )
-        rollout_full = updated_ppo.buffer_state[0] == 0
-        updated_weights = (updated_ppo.actor_train_state, updated_ppo.critic_train_state)
-
-        def _on_rollout_full(target: PPOBase) -> PPOBase:
-            started = target.background_plan.start(updated_weights)
-            delay_weights = started.background_plan.ticks_left > 0
-            live_ppo = jax.lax.cond(
-                delay_weights,
-                lambda _: target.ppo.replace(buffer_state=updated_ppo.buffer_state),
-                lambda _: updated_ppo,
-                None,
+        def _do_update(carry: tuple[PPOBase, jax.Array]) -> tuple[PPOBase, jax.Array, jax.Array]:
+            target, key = carry
+            actor_ts, critic_ts, metrics, key = update_from_buffer(
+                target.ppo, target.buffer_state, key, gae_fn=target._gae_fn()
             )
-            return started.replace(ppo=live_ppo, has_previous=jnp.bool_(False))
+            new_params = (
+                actor_ts.params,
+                None if critic_ts is None else critic_ts.params,
+                actor_ts.step,
+                None if critic_ts is None else critic_ts.step,
+            )
+            timer = target.timers["learn"].start(new_params)
+            return (
+                target._set_timer("learn", timer).replace(
+                    actor_train_state=actor_ts.replace(params=None),
+                    critic_train_state=None if critic_ts is None else critic_ts.replace(params=None),
+                    has_previous=jnp.bool_(False),
+                ),
+                metrics,
+                key,
+            )
 
-        def _on_append_only(target: PPOBase) -> PPOBase:
-            return target.replace(ppo=target.ppo.replace(buffer_state=updated_ppo.buffer_state))
-
-        agent = jax.lax.cond(rollout_full, _on_rollout_full, _on_append_only, self)
-        plan_metrics = jnp.where(rollout_full, metrics, nan_metrics)
-        return agent, nan_metrics, plan_metrics, rng
+        return jax.lax.cond(
+            rollout_full,
+            _do_update,
+            lambda unchanged: (unchanged[0], nan_metrics, unchanged[1]),
+            (updated, rng),
+        )
 
     def run_deferred_update(self, rng: jax.Array) -> tuple[PPOBase, jax.Array, jax.Array]:
-        """Run PPO epochs on the completed rollout buffer and populate background_plan.pending."""
+        """Run PPO epochs on the completed rollout buffer and populate learn.pending."""
         actor_ts, critic_ts, metrics, rng = update_from_buffer(
-            self.ppo, self.ppo.buffer_state, rng, gae_fn=self.advantage_fn
+            self.ppo, self.buffer_state, rng, gae_fn=self._gae_fn()
         )
-        updated_weights = (actor_ts, critic_ts)
-        updated_timer = self.timers["background_plan"].replace(pending=updated_weights)
-        agent = self.replace(timers={**self.timers, "background_plan": updated_timer})
-        delay_weights = (updated_timer.ticks_left > 0) | getattr(self, "update_pending", jnp.bool_(False))
-        installed_ppo = self.ppo.replace(actor_train_state=actor_ts, critic_train_state=critic_ts)
-        agent = jax.lax.cond(
-            delay_weights,
-            lambda item: item,
-            lambda item: item.replace(ppo=installed_ppo),
-            agent,
+        updated_params = (
+            actor_ts.params,
+            None if critic_ts is None else critic_ts.params,
+            actor_ts.step,
+            None if critic_ts is None else critic_ts.step,
         )
-        return agent, metrics, rng
+        timer = self.timers["learn"]
+        delay_weights = (timer.ticks_left > 0) | getattr(self, "update_pending", jnp.bool_(False))
+        next_value = jax.lax.cond(delay_weights, lambda _: timer.value, lambda _: updated_params, None)
+        return (
+            self._set_timer("learn", timer.replace(value=next_value, pending=updated_params)).replace(
+                actor_train_state=actor_ts.replace(params=None),
+                critic_train_state=None if critic_ts is None else critic_ts.replace(params=None),
+            ),
+            metrics,
+            rng,
+        )
 
-    def estimate_ticks(
+    def _tick_pricing_calls(
         self,
-        sample_observation: EnvObservation,
+        sample_observation: jax.Array,
         rng: jax.Array,
-        metric: Literal["kernels", "bytes", "flops"] = "kernels",
-    ) -> PPOBase:
-        """Price perceive, act, and background_plan via XLA and store them as timer defaults."""
+    ) -> dict[str, tuple[Callable[..., Any], tuple[Any, ...]]]:
         _, sample_agent_state = self.perceive(sample_observation)
         base_transition = (
             sample_agent_state,
@@ -585,158 +777,36 @@ class PPOBase(AgentAsyncInterface):
             jnp.bool_(False),
             self.previous_value_and_log_prob,
         )
-        sample_transition = (*base_transition, jnp.int32(1)) if self.include_duration else base_transition
-        advantage_fn = self.advantage_fn
+        sample_transition = (*base_transition, jnp.int32(1)) if self.use_semi_mdp else base_transition
+        advantage_fn = self._gae_fn()
 
         def _update_call(ppo_state: AgentState, transition: Any, key: jax.Array) -> Any:
             return update_step(ppo_state, transition, jnp.int32(0), key, gae_fn=advantage_fn)
 
-        named_calls = {
-            "perceive": (type(self)._encode_observation, (self, sample_observation.observation)),
+        return {
+            "perceive": (type(self)._encode_observation, (self, sample_observation)),
             "act": (agent_step, (self.ppo, sample_agent_state, jnp.int32(0), rng)),
-            "background_plan": (_update_call, (self.ppo, sample_transition, rng)),
+            "learn": (_update_call, (self.ppo, sample_transition, rng)),
         }
-        relative_ticks, _ = estimate_annotation_ticks(named_calls, metric=metric)
-        updated_timers = {
-            name: timer.replace(default_ticks=jnp.int32(relative_ticks[name]))
-            for name, timer in self.timers.items()
-        }
-        return self.replace(timers=updated_timers, stage_ticks={})
-
-
-@struct.dataclass
-class AsyncPPO(SingleThreaded, PPOBase):
-    """Single-threaded blocking PPO combining SingleThreaded with PPOBase."""
-
-
-@struct.dataclass
-class SingleThreadedStaleObsPPO(SingleThreadedStaleObs, PPOBase):
-    """Single-threaded blocking PPO that uses the most recent observation once idle after an update."""
-
-
-@struct.dataclass
-class SingleThreadedNonBlockingDropPPO(SingleThreadedNonBlockingDrop, PPOBase):
-    """Single-threaded non-blocking PPO that starts updates like blocking and cancels on new observations."""
-
-
-@struct.dataclass
-class SingleThreadedNonBlockingPPO(SingleThreadedNonBlocking, PPOBase):
-    """Single-threaded non-blocking PPO (pauses background_plan while inference steps)."""
-
-
-@struct.dataclass
-class SingleThreadedRescheduledPPO(SingleThreadedRescheduled, PPOBase):
-    """Single-threaded non-blocking PPO (cancels partial background_plan and reschedules after inference)."""
-
-    @classmethod
-    def init(
-        cls,
-        agent_config: Any,
-        action_dim: int,
-        continuous: bool,
-        obs_shape: tuple[int, ...],
-        rng: jax.Array,
-        **kwargs: Any,
-    ) -> tuple[SingleThreadedRescheduledPPO, jax.Array]:
-        """Initialize SingleThreadedRescheduledPPO with initial weights in deferred_update."""
-        base_agent, rng = super().init(agent_config, action_dim, continuous, obs_shape, rng, **kwargs)
-        initial_weights = (base_agent.ppo.actor_train_state, base_agent.ppo.critic_train_state)
-        return base_agent.replace(
-            discard_count=jnp.int32(0),
-            reschedule_pending=jnp.bool_(False),
-            deferred_update=initial_weights,
-        ), rng
-
-
-@struct.dataclass
-class MultiThreadedPPO(MultiThreadedPerceiveAndUpdate, PPOBase):
-    """Multi-threaded PPO combining MultiThreadedPerceiveAndUpdate with PPOBase."""
-
-
-@struct.dataclass
-class SemiMDPPPO(SemiMDP, AsyncPPO):
-    """Asynchronous Semi-MDP PPO storing elapsed environment steps per transition."""
-
-    @staticmethod
-    def calculate_semi_mdp_gae(
-        trajectory_batch: Any,
-        next_values: jax.Array,
-        discount_factor: float | jax.Array,
-        trace_decay: float | jax.Array,
-        durations: jax.Array,
-    ) -> tuple[jax.Array, jax.Array]:
-        """Compute generalized advantage estimates with per-transition discount_factor**duration."""
-
-        def _accumulate_advantage(
-            running_advantage: jax.Array,
-            step_tuple: tuple[Any, jax.Array, jax.Array],
-        ) -> tuple[jax.Array, jax.Array]:
-            transition, next_value, duration = step_tuple
-            step_discount = jnp.float32(discount_factor) ** duration.astype(jnp.float32)
-            temporal_difference_error = (
-                transition.reward + step_discount * next_value * (1 - transition.terminated) - transition.value
-            )
-            running_advantage = (
-                temporal_difference_error + step_discount * trace_decay * (1 - transition.done) * running_advantage
-            )
-            return running_advantage, running_advantage
-
-        _, advantages = jax.lax.scan(
-            _accumulate_advantage,
-            jnp.zeros(()),
-            (trajectory_batch, next_values, durations),
-            reverse=True,
-            unroll=16,
-        )
-        return advantages, advantages + trajectory_batch.value
-
-    advantage_fn: Callable[..., tuple[jax.Array, jax.Array]] = struct.field(
-        pytree_node=False, kw_only=True, default=calculate_semi_mdp_gae
-    )
-    include_duration: bool = struct.field(pytree_node=False, kw_only=True, default=True)
-
-    @classmethod
-    def _extra_dummy_items(cls) -> tuple[jax.Array, ...]:
-        return (jnp.ones((), dtype=jnp.int32),)
-
-
-@struct.dataclass
-class UpdateObservingPPO(ObserveUpdate, SemiMDPPPO):
-    """Semi-MDP PPO whose perceive reads its own rollout buffer slot to observe upcoming updates."""
-
-    @classmethod
-    def _update_period_from_config(cls, config: Any) -> int:
-        return int(config.rollout_steps)
-
-    def _update_period(self) -> int:
-        return int(self.ppo.agent_config.rollout_steps)
-
-    def _schedule_cursor(self) -> jax.Array:
-        return self.ppo.buffer_state[0]
 
 
 __all__ = [
     "METRIC_NAMES",
     "AgentAsyncInterface",
     "AgentState",
-    "AsyncPPO",
-    "EnvObservation",
     "EnvTransition",
-    "MultiThreadedPPO",
+    "NetworkConfig",
     "PPOAgent",
     "PPOBase",
-    "SemiMDPPPO",
-    "SingleThreadedNonBlockingDropPPO",
-    "SingleThreadedNonBlockingPPO",
-    "SingleThreadedRescheduledPPO",
-    "SingleThreadedStaleObsPPO",
+    "PPOConfig",
+    "ReplayBuffer",
     "Transition",
-    "UpdateObservingPPO",
     "accumulate_discounted_reward",
     "actor_critic_loss",
     "agent_step",
     "append_transition",
     "calculate_gae",
+    "calculate_semi_mdp_gae",
     "create_minibatches",
     "critic_loss",
     "init_agent_state",

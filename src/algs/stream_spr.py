@@ -1,21 +1,16 @@
-"""RunningStats plus synchronous and asynchronous streaming QRC-SPR and StreamQ-SPR."""
-
 from __future__ import annotations
 
 import math
 from dataclasses import dataclass
-from typing import Any, ClassVar, Literal
+from typing import Any, ClassVar
 
 import flax.linen as nn
 import jax
 import jax.numpy as jnp
 import optax
-from async_rl.helpers.cost_helpers import estimate_annotation_ticks
 from flax import struct
-from interfaces import AgentAsyncInterface
-from sim.sim import EnvObservation, TimedMethod, timed_method
-
-from algs.agent_designs import ObserveUpdate, SemiMDP, SingleThreaded
+from interfaces import AgentAsyncInterface, TimedMethod
+from interfaces.async_interface import _compose_designs
 
 SPR_METRIC_NAMES = ("td_error", "spr_loss")
 
@@ -59,6 +54,30 @@ class RunningStats:
     def scale(self, sample: jax.Array, eps: float = 1e-8) -> jax.Array:
         """Scale sample by dividing by standard deviation without shifting the mean."""
         return jnp.asarray(sample, dtype=jnp.float32) / jnp.sqrt(self.var + jnp.float32(eps))
+
+
+def update_obs_stats(observation: jax.Array, obs_stats: RunningStats, enabled: bool) -> RunningStats:
+    """Update running observation moments with flattened observation when enabled."""
+    if not enabled:
+        return obs_stats
+    return obs_stats.update(jnp.asarray(observation, dtype=jnp.float32).reshape((-1,)))
+
+
+def scale_reward_step(
+    raw_reward: jax.Array,
+    done: jax.Array,
+    reward_stats: RunningStats,
+    reward_trace: jax.Array,
+    gamma: float,
+    enabled: bool,
+) -> tuple[jax.Array, RunningStats, jax.Array]:
+    """Update discounted return trace and divide reward by running return std when enabled."""
+    reward = jnp.float32(raw_reward)
+    if not enabled:
+        return reward, reward_stats, reward_trace
+    next_trace = reward_trace * jnp.float32(gamma) * (~done).astype(jnp.float32) + reward
+    next_stats = reward_stats.update(next_trace)
+    return next_stats.scale(reward), next_stats, next_trace
 
 
 @dataclass(frozen=True)
@@ -590,10 +609,7 @@ class StreamSPRBase(AgentAsyncInterface):
     """Shared async scaffold for streaming SPR methods (QRC-SPR and StreamQ-SPR)."""
 
     metric_names: ClassVar[tuple[str, ...]] = SPR_METRIC_NAMES
-    _update_timer_name: ClassVar[str] = "learn"
 
-    q_params: Any = struct.field(kw_only=True)
-    spr_state: SPRState = struct.field(kw_only=True)
     decision_count: jax.Array = struct.field(kw_only=True)
     obs_stats: RunningStats = struct.field(kw_only=True)
     reward_stats: RunningStats = struct.field(kw_only=True)
@@ -606,7 +622,16 @@ class StreamSPRBase(AgentAsyncInterface):
     trans_apply_fn: Any = struct.field(pytree_node=False, kw_only=True)
     spr_config: StreamSPRConfig = struct.field(pytree_node=False, kw_only=True)
     num_actions: int = struct.field(pytree_node=False, kw_only=True)
-    use_semi_mdp: bool = struct.field(pytree_node=False, kw_only=True, default=False)
+
+    @property
+    def q_params(self) -> Any:
+        """Live Q-network parameters stored in the learn countdown."""
+        return self.timers["learn"].value[0]
+
+    @property
+    def spr_state(self) -> SPRState:
+        """Live SPR state stored in the learn countdown."""
+        return self.timers["learn"].value[-1]
 
     @classmethod
     def _encoded_observation_shape(cls, config: StreamSPRConfig, obs_shape: tuple[int, ...]) -> tuple[int, ...]:
@@ -658,32 +683,19 @@ class StreamSPRBase(AgentAsyncInterface):
         }
         return q_params, spr_state, fns, rng
 
-    def _action_from_decision(self, decision: Any) -> jax.Array:
-        return decision[0]
-
-    def _empty_learn_metrics(self) -> jax.Array:
-        return jnp.full((len(SPR_METRIC_NAMES),), jnp.nan)
-
-    def _empty_plan_metrics(self) -> jax.Array:
-        return jnp.full((len(SPR_METRIC_NAMES),), jnp.nan)
-
     def _current_epsilon(self) -> jax.Array:
         cfg = self.spr_config
         frac = jnp.minimum(1.0, self.decision_count.astype(jnp.float32) / jnp.float32(max(1, cfg.exploration_steps)))
         return jnp.float32(cfg.start_e) + frac * jnp.float32(cfg.end_e - cfg.start_e)
 
-    @timed_method
-    def perceive(self, observation: EnvObservation) -> tuple[StreamSPRBase, jax.Array]:
+    def perceive(self, observation: jax.Array) -> tuple[StreamSPRBase, jax.Array]:
         """Normalize raw observation with current obs_stats and append any schedule features."""
-        return self, self._encode_observation(observation.observation)
+        return self, self._encode_observation(observation)
 
     def _scale_reward(self, raw_reward: jax.Array, done: jax.Array) -> tuple[jax.Array, RunningStats, jax.Array]:
-        rew = jnp.float32(raw_reward)
-        if not self.spr_config.scale_reward:
-            return rew, self.reward_stats, self.reward_trace
-        next_trace = self.reward_trace * jnp.float32(self.spr_config.gamma) * (~done).astype(jnp.float32) + rew
-        next_stats = self.reward_stats.update(next_trace)
-        return next_stats.scale(rew), next_stats, next_trace
+        return scale_reward_step(
+            raw_reward, done, self.reward_stats, self.reward_trace, self.spr_config.gamma, self.spr_config.scale_reward
+        )
 
     def _lr_scale(self) -> jax.Array:
         if self.spr_config.lr_decay_steps <= 0:
@@ -691,7 +703,6 @@ class StreamSPRBase(AgentAsyncInterface):
         frac = self.decision_count.astype(jnp.float32) / jnp.float32(max(1, self.spr_config.lr_decay_steps))
         return jnp.maximum(jnp.float32(0.05), jnp.float32(1.0) - frac)
 
-    @timed_method
     def act(self, agent_state: jax.Array, rng: jax.Array) -> tuple[StreamSPRBase, tuple[jax.Array, jax.Array], jax.Array]:
         """Select an epsilon-greedy action and return ((action, nongreedy), rng)."""
         rng, rand_key, explore_key = jax.random.split(rng, 3)
@@ -703,42 +714,49 @@ class StreamSPRBase(AgentAsyncInterface):
         nongreedy = action != greedy
         return self.replace(decision_count=self.decision_count + jnp.int32(1)), (action, nongreedy), rng
 
-    def estimate_ticks(
+    def _tick_pricing_calls(
         self,
-        sample_observation: EnvObservation,
+        sample_observation: jax.Array,
         rng: jax.Array,
-        metric: Literal["kernels", "bytes", "flops"] = "kernels",
-    ) -> StreamSPRBase:
-        """Price perceive, act, and streaming SPR learn via XLA and store them as timer defaults."""
+    ) -> dict[str, tuple[Any, tuple[Any, ...]]]:
         _, sample_obs = self.perceive(sample_observation)
-        ready_agent = self.replace(
-            previous_agent_state=sample_obs,
-            has_previous=jnp.bool_(True),
-            spr_state=self.spr_state.replace(
-                traj_buffer=self.spr_state.traj_buffer.replace(count=jnp.int32(self.spr_config.spr_prediction_depth))
-            ),
+        ready_spr = self.spr_state.replace(
+            traj_buffer=self.spr_state.traj_buffer.replace(count=jnp.int32(self.spr_config.spr_prediction_depth))
         )
-        named_calls = {
+        ready_payload = (*self.timers["learn"].value[:-1], ready_spr)
+        ready_agent = self._set_timer(
+            "learn", self.timers["learn"].replace(value=ready_payload, pending=ready_payload)
+        ).replace(previous_agent_state=sample_obs, has_previous=jnp.bool_(True))
+        return {
             "perceive": (type(self).perceive, (self, sample_observation)),
             "act": (type(self).act, (self, sample_obs, rng)),
-            "learn": (type(self)._commit_transition, (ready_agent, sample_observation, rng)),
+            "learn": (type(self).learn, (ready_agent, sample_obs, sample_observation, rng)),
         }
-        relative_ticks, _ = estimate_annotation_ticks(named_calls, metric=metric)
-        updated_timers = {
-            name: timer.replace(default_ticks=jnp.int32(relative_ticks[name]))
-            for name, timer in self.timers.items()
-        }
-        return self.replace(timers=updated_timers, stage_ticks={})
 
 
 @struct.dataclass
 class QRCSPRBase(StreamSPRBase):
     """Streaming QRC(lambda) with Self-Predictive Representations (QRC-SPR)."""
 
-    h_params: Any = struct.field(kw_only=True)
-    h_trace: jax.Array = struct.field(kw_only=True)
-    grad_h_trace: Any = struct.field(kw_only=True)
-    grad_q_trace: Any = struct.field(kw_only=True)
+    @property
+    def h_params(self) -> Any:
+        """Live auxiliary h-network parameters stored in the learn countdown."""
+        return self.timers["learn"].value[1]
+
+    @property
+    def h_trace(self) -> jax.Array:
+        """Live h eligibility trace stored in the learn countdown."""
+        return self.timers["learn"].value[2]
+
+    @property
+    def grad_h_trace(self) -> Any:
+        """Live h-gradient eligibility trace stored in the learn countdown."""
+        return self.timers["learn"].value[3]
+
+    @property
+    def grad_q_trace(self) -> Any:
+        """Live q-gradient eligibility trace stored in the learn countdown."""
+        return self.timers["learn"].value[4]
 
     @classmethod
     def init(
@@ -747,9 +765,13 @@ class QRCSPRBase(StreamSPRBase):
         action_dim: int,
         obs_shape: tuple[int, ...],
         rng: jax.Array,
+        *,
+        designs: tuple[type[AgentAsyncInterface], ...] = (),
         **kwargs: Any,
     ) -> tuple[QRCSPRBase, jax.Array]:
         """Initialize QRC-SPR online, auxiliary, and SPR networks, zero traces, and timers."""
+        if designs:
+            return _compose_designs(cls, tuple(designs)).init(config, action_dim, obs_shape, rng, **kwargs)
         raw_obs_dim = math.prod(obs_shape)
         obs_dim = math.prod(cls._encoded_observation_shape(config, obs_shape))
         q_params, spr_state, fns, rng = cls._init_spr_components(config, action_dim, obs_dim, rng)
@@ -770,68 +792,46 @@ class QRCSPRBase(StreamSPRBase):
             "learn": TimedMethod.init(initial_payload, raw_workload.get("learn", 0)),
         }
         agent = cls(
-            q_params=q_params,
-            spr_state=spr_state,
             decision_count=jnp.int32(0),
             obs_stats=RunningStats.init((raw_obs_dim,)),
             reward_stats=RunningStats.init(()),
             reward_trace=jnp.float32(0.0),
-            h_params=h_params,
-            h_trace=h_trace,
-            grad_h_trace=grad_h_trace,
-            grad_q_trace=grad_q_trace,
             spr_config=config,
             num_actions=action_dim,
             timers=timers,
             previous_agent_state=dummy_obs,
             previous_decision=zero_decision,
-            has_previous=jnp.bool_(False),
-            pending_reward=jnp.float32(0.0),
-            pending_terminated=jnp.bool_(False),
-            pending_truncated=jnp.bool_(False),
-            pending_duration=jnp.int32(0),
             **fns,
             **kwargs,
         )
         return agent, rng
 
-    def _install_background_plan(self) -> QRCSPRBase:
-        new_q, new_h, new_htr, new_gh, new_gq, new_spr = self.learn.value
-        return self.replace(
-            q_params=new_q,
-            h_params=new_h,
-            h_trace=new_htr,
-            grad_h_trace=new_gh,
-            grad_q_trace=new_gq,
-            spr_state=new_spr,
-        )
-
-    def _commit_transition(
-        self, observation: EnvObservation, rng: jax.Array
-    ) -> tuple[QRCSPRBase, jax.Array, jax.Array, jax.Array]:
+    def learn(
+        self, agent_state: jax.Array, observation: jax.Array, rng: jax.Array
+    ) -> tuple[QRCSPRBase, jax.Array, jax.Array]:
+        """Execute one streaming QRC-SPR update and start the learn countdown."""
         cfg = self.spr_config
-        raw_next = jnp.asarray(observation.observation, dtype=jnp.float32).reshape((-1,))
-        next_obs_stats = self.obs_stats.update(raw_next) if cfg.normalize_obs else self.obs_stats
-        next_obs = self._encode_observation(observation.observation, stats=next_obs_stats)
-        obs = self.previous_agent_state
+        next_obs_stats = update_obs_stats(observation, self.obs_stats, cfg.normalize_obs)
+        next_obs = self._encode_observation(observation, stats=next_obs_stats)
         action, nongreedy = self.previous_decision
         done = self.pending_terminated | self.pending_truncated
         duration = jnp.maximum(self.pending_duration, jnp.int32(1)) if self.use_semi_mdp else jnp.int32(1)
         scaled_reward, next_rew_stats, next_rew_trace = self._scale_reward(self.pending_reward, done)
 
+        q_params, h_params, h_trace, grad_h_trace, grad_q_trace, spr_state = self.timers["learn"].value
         new_q, new_h, next_h_tr, next_gh, next_gq, next_spr, metrics = qrc_spr_learn_step(
             self.q_apply_fn,
             self.enc_apply_fn,
             self.proj_apply_fn,
             self.pred_apply_fn,
             self.trans_apply_fn,
-            self.q_params,
-            self.h_params,
-            self.h_trace,
-            self.grad_h_trace,
-            self.grad_q_trace,
-            self.spr_state,
-            obs,
+            q_params,
+            h_params,
+            h_trace,
+            grad_h_trace,
+            grad_q_trace,
+            spr_state,
+            agent_state,
             action,
             scaled_reward,
             next_obs,
@@ -845,33 +845,22 @@ class QRCSPRBase(StreamSPRBase):
         payload = (new_q, new_h, next_h_tr, next_gh, next_gq, next_spr)
 
         def _start_learn(target: QRCSPRBase) -> QRCSPRBase:
-            started = target.replace(
+            return target.replace(
                 obs_stats=next_obs_stats, reward_stats=next_rew_stats, reward_trace=next_rew_trace
-            ).learn.start(payload)
-            installed = jax.lax.cond(
-                started.learn.ticks_left > 0,
-                lambda item: item,
-                lambda item: item.replace(
-                    q_params=new_q,
-                    h_params=new_h,
-                    h_trace=next_h_tr,
-                    grad_h_trace=next_gh,
-                    grad_q_trace=next_gq,
-                    spr_state=next_spr,
-                ),
-                started,
-            )
-            return installed.replace(has_previous=jnp.bool_(False))
+            )._set_timer("learn", target.timers["learn"].start(payload)).replace(has_previous=jnp.bool_(False))
 
-        agent = jax.lax.cond(self.learn.ticks_left > 0, lambda unchanged: unchanged, _start_learn, self)
-        return agent, metrics, self._empty_plan_metrics(), rng
+        agent = jax.lax.cond(self.timers["learn"].ticks_left > 0, lambda unchanged: unchanged, _start_learn, self)
+        return agent, metrics, rng
 
 
 @struct.dataclass
 class StreamQSPRBase(StreamSPRBase):
     """Streaming ObGD Q(lambda) with Self-Predictive Representations (StreamQ-SPR)."""
 
-    z_trace: Any = struct.field(kw_only=True)
+    @property
+    def z_trace(self) -> Any:
+        """Live ObGD eligibility trace stored in the learn countdown."""
+        return self.timers["learn"].value[1]
 
     @classmethod
     def init(
@@ -880,9 +869,13 @@ class StreamQSPRBase(StreamSPRBase):
         action_dim: int,
         obs_shape: tuple[int, ...],
         rng: jax.Array,
+        *,
+        designs: tuple[type[AgentAsyncInterface], ...] = (),
         **kwargs: Any,
     ) -> tuple[StreamQSPRBase, jax.Array]:
         """Initialize StreamQ-SPR network, ObGD eligibility trace, SPR heads, and timers."""
+        if designs:
+            return _compose_designs(cls, tuple(designs)).init(config, action_dim, obs_shape, rng, **kwargs)
         raw_obs_dim = math.prod(obs_shape)
         obs_dim = math.prod(cls._encoded_observation_shape(config, obs_shape))
         q_params, spr_state, fns, rng = cls._init_spr_components(config, action_dim, obs_dim, rng)
@@ -898,55 +891,43 @@ class StreamQSPRBase(StreamSPRBase):
             "learn": TimedMethod.init(initial_payload, raw_workload.get("learn", 0)),
         }
         agent = cls(
-            q_params=q_params,
-            spr_state=spr_state,
             decision_count=jnp.int32(0),
             obs_stats=RunningStats.init((raw_obs_dim,)),
             reward_stats=RunningStats.init(()),
             reward_trace=jnp.float32(0.0),
-            z_trace=z_trace,
             spr_config=config,
             num_actions=action_dim,
             timers=timers,
             previous_agent_state=dummy_obs,
             previous_decision=zero_decision,
-            has_previous=jnp.bool_(False),
-            pending_reward=jnp.float32(0.0),
-            pending_terminated=jnp.bool_(False),
-            pending_truncated=jnp.bool_(False),
-            pending_duration=jnp.int32(0),
             **fns,
             **kwargs,
         )
         return agent, rng
 
-    def _install_background_plan(self) -> StreamQSPRBase:
-        new_q, new_z, new_spr = self.learn.value
-        return self.replace(q_params=new_q, z_trace=new_z, spr_state=new_spr)
-
-    def _commit_transition(
-        self, observation: EnvObservation, rng: jax.Array
-    ) -> tuple[StreamQSPRBase, jax.Array, jax.Array, jax.Array]:
+    def learn(
+        self, agent_state: jax.Array, observation: jax.Array, rng: jax.Array
+    ) -> tuple[StreamQSPRBase, jax.Array, jax.Array]:
+        """Execute one streaming StreamQ-SPR update and start the learn countdown."""
         cfg = self.spr_config
-        raw_next = jnp.asarray(observation.observation, dtype=jnp.float32).reshape((-1,))
-        next_obs_stats = self.obs_stats.update(raw_next) if cfg.normalize_obs else self.obs_stats
-        next_obs = self._encode_observation(observation.observation, stats=next_obs_stats)
-        obs = self.previous_agent_state
+        next_obs_stats = update_obs_stats(observation, self.obs_stats, cfg.normalize_obs)
+        next_obs = self._encode_observation(observation, stats=next_obs_stats)
         action, nongreedy = self.previous_decision
         done = self.pending_terminated | self.pending_truncated
         duration = jnp.maximum(self.pending_duration, jnp.int32(1)) if self.use_semi_mdp else jnp.int32(1)
         scaled_reward, next_rew_stats, next_rew_trace = self._scale_reward(self.pending_reward, done)
 
+        q_params, z_trace, spr_state = self.timers["learn"].value
         new_q, next_z, next_spr, metrics = streamq_spr_learn_step(
             self.q_apply_fn,
             self.enc_apply_fn,
             self.proj_apply_fn,
             self.pred_apply_fn,
             self.trans_apply_fn,
-            self.q_params,
-            self.z_trace,
-            self.spr_state,
-            obs,
+            q_params,
+            z_trace,
+            spr_state,
+            agent_state,
             action,
             scaled_reward,
             next_obs,
@@ -960,55 +941,16 @@ class StreamQSPRBase(StreamSPRBase):
         payload = (new_q, next_z, next_spr)
 
         def _start_learn(target: StreamQSPRBase) -> StreamQSPRBase:
-            started = target.replace(
+            return target.replace(
                 obs_stats=next_obs_stats, reward_stats=next_rew_stats, reward_trace=next_rew_trace
-            ).learn.start(payload)
-            installed = jax.lax.cond(
-                started.learn.ticks_left > 0,
-                lambda item: item,
-                lambda item: item.replace(q_params=new_q, z_trace=next_z, spr_state=next_spr),
-                started,
-            )
-            return installed.replace(has_previous=jnp.bool_(False))
+            )._set_timer("learn", target.timers["learn"].start(payload)).replace(has_previous=jnp.bool_(False))
 
-        agent = jax.lax.cond(self.learn.ticks_left > 0, lambda unchanged: unchanged, _start_learn, self)
-        return agent, metrics, self._empty_plan_metrics(), rng
-
-
-@struct.dataclass
-class AsyncQRCSPR(SingleThreaded, QRCSPRBase):
-    """Single-threaded blocking QRC-SPR."""
-
-
-@struct.dataclass
-class AsyncStreamQSPR(SingleThreaded, StreamQSPRBase):
-    """Single-threaded blocking StreamQ-SPR."""
-
-
-@struct.dataclass
-class SemiMDPQRCSPR(SemiMDP, AsyncQRCSPR):
-    """Semi-MDP QRC-SPR discounting TD targets and Watkins traces by gamma**duration."""
-
-
-@struct.dataclass
-class SemiMDPStreamQSPR(SemiMDP, AsyncStreamQSPR):
-    """Semi-MDP StreamQ-SPR discounting TD targets and ObGD traces by gamma**duration."""
-
-
-@struct.dataclass
-class UpdateObservingQRCSPR(ObserveUpdate, SemiMDPQRCSPR):
-    """Semi-MDP QRC-SPR whose perceive appends streaming update-schedule features."""
-
-
-@struct.dataclass
-class UpdateObservingStreamQSPR(ObserveUpdate, SemiMDPStreamQSPR):
-    """Semi-MDP StreamQ-SPR whose perceive appends streaming update-schedule features."""
+        agent = jax.lax.cond(self.timers["learn"].ticks_left > 0, lambda unchanged: unchanged, _start_learn, self)
+        return agent, metrics, rng
 
 
 __all__ = [
     "SPR_METRIC_NAMES",
-    "AsyncQRCSPR",
-    "AsyncStreamQSPR",
     "OnlineEncoder",
     "PredictorHead",
     "ProjectionHead",
@@ -1017,20 +959,18 @@ __all__ = [
     "RunningStats",
     "SPRState",
     "SPRTrajectoryBuffer",
-    "SemiMDPQRCSPR",
-    "SemiMDPStreamQSPR",
     "StreamQSPRBase",
     "StreamSPRBase",
     "StreamSPRConfig",
     "TransitionHead",
-    "UpdateObservingQRCSPR",
-    "UpdateObservingStreamQSPR",
     "cosine_similarity_loss",
     "ema_update",
     "orthogonal_component_against",
     "orthogonal_gradient_projection",
     "qrc_spr_learn_step",
+    "scale_reward_step",
     "sparse_init",
     "streamq_spr_learn_step",
     "update_momentum",
+    "update_obs_stats",
 ]

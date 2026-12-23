@@ -1,171 +1,245 @@
 # Asynchronous Reinforcement Learning
 
-## Wrap the environment
+## Quickstart
 
 ```python
+import gymnax
+import jax
+from algs import PPO
 from async_rl import AsyncEnvironment
 
+agent_rng_key, env_rng_key = jax.random.split(jax.random.key(0))
+acrobot, env_config = gymnax.make("Acrobot-v1")
+acrobot_noop_action = 1  # apply no torque
+
+env = AsyncEnvironment(
+    acrobot,
+    env_config=env_config,
+    rng_key=env_rng_key,
+    default_action=acrobot_noop_action,  # default is None: the action used when the environment steps and the agent dropped communication
+    ticks_per_step=1,  # default is 1: ticks between environment steps
+    step_duration=1,  # default is 1: ticks the environment spends stepping
+)
+obs, env_state = env.reset()
+agent = PPO.init(config, action_dim, obs.shape, agent_rng_key)
+
+for _ in range(10):
+    agent, action, metrics = agent.step(obs)
+    obs, env_state, reward, done, info = env.step(env_state, action, dt=2)
+```
+
+Some environments do not have a `no-op` action, such as cartpole, which only permits moving the cart left or right.
+In this instance, the default action can be set to repeat the last action `default_action='repeat_last'`.
+However, algorithms taken off-the-shelf from the synchronous setting are not designed to handle unresponsive dropped communication gracefully.
+If `default_action` is `None`, then `dt` must stay at `1`, and passing `dt > 1` raises an exception because the environment has no fallback action for missed steps.
+
+```python
+cartpole, env_config = gymnax.make("CartPole-v1")
+env = AsyncEnvironment(
+    cartpole,
+    env_config=env_config,
+    rng_key=env_rng_key,
+    default_action="repeat_last",  # repeat the last action received from the agent to maintain compatibility
+    ticks_per_step=1,
+    step_duration=1,
+)
+```
+
+![AsyncEnvironment parameters](imgs/async_env_kwargs.svg)
+
+## Sweeping speed ratios
+
+To study how an algorithm performs under different settings, pair `ticks_per_step=A` on the environment with `dt=E` ticks per agent step in the loop.
+This pairing expresses any rational speed ratio `A:E`, evaluating fast agents down to slow agents.
+
+```python
+# Sweep ratios of [A, E] using ticks_per_step=A and dt=E
+for A, E in [(8, 1), (4, 1), (2, 1), (1, 1), (1, 2), (1, 4), (1, 8)]:
+    env = AsyncEnvironment(
+        cartpole,
+        env_config=env_config,
+        rng_key=env_rng_key,
+        ticks_per_step=A,
+        default_action="repeat_last",
+    )
+    obs, env_state = env.reset()
+    # Each agent step advances the environment by dt=E ticks
+    obs, env_state, reward, done, info = env.step(env_state, action, dt=E)
+```
+
+For example, sweeping PPO across speed ratios on CartPole shows strong performance when the agent keeps pace with the environment and sharp degradation in performance once the environment outpaces the agent.
+In this regime, experiments should wrap the environment with a logger first, then with the AsyncEnvironment wrapper, so that logging returns are accurate to what the environment measures.
+
+![PPO speed ratio sweep](imgs/update_observing_ppo.svg)
+
+# Introduction to the Asynchronous Setting
+
+Wrapping an environment with `AsyncEnvironment` will, by default, replicate the results of the synchronous setting.
+```python
+import gymnax
+import jax
+from algs import PPO
+from async_rl import AsyncEnvironment
+
+# Make rng keys
+agent_rng_key, env_rng_key = jax.random.split(jax.random.key(0))
 cartpole, env_config = gymnax.make("CartPole-v1")
 
 # Environment is wrapped in AsyncEnvironment
-async_env = AsyncEnvironment(
-    cartpole,
-    environment_tick_rate=1,
-    agent_tick_rate=1,
-)
-obs, env_state = async_env.reset(reset_key, env_params)
+env = AsyncEnvironment(cartpole, env_config=env_config, rng_key=env_rng_key)
+obs, env_state = env.reset()
+
+# Our agent
+agent = PPO.init(config, action_dim, obs.shape, agent_rng_key)
+
+for time_step in range(10):
+    # Observe and act
+    agent, action, metrics = agent.step(obs)
+
+    # Environment steps with latest action, returning the result
+    obs, env_state, reward, done, info = env.step(env_state, action)
 ```
 
-Then, your usual training loop will work.
-```python
-obs, env_state = env.reset(reset_key, env_params)
-agent, rng = PPO.init(config, action_dim, obs.shape, rng)
-
-for step_index in range(num_steps):
-    agent, action, metrics, rng = agent.step(obs, rng)
-    obs, env_state, reward, done, info = env.step(step_key, env_state, action, env_params)
-```
-
+The way our agents usually interact with an environment looks like the following.
 
 ![Synchronous agent-environment loop](imgs/sync_agent_step.svg)
 
-## The simulator can be given the time (in ticks) so that it can simulate these processing delays.
+## The agent and environment could take time to process
 
-The environment is defined to run at the rate of the agent:
+The agent takes time to process an observation and select an action.
+The environment can also take time to process.
+Dividing each step into smaller units of time, called *ticks*, isolates the moments where the agent and environment communicate.
+
 ```python
-async_env = AsyncEnvironment(
+env_kwargs = dict(env_config=env_config, rng_key=env_rng_key)
+env = AsyncEnvironment(
     cartpole,
-    environment_tick_rate=1,
-    agent_tick_rate=1,
+    **env_kwargs,
+    ticks_per_step=2,
+    step_duration=1,
 )
+obs, env_state = env.reset()
+info = {"new_observation": True}
+
+for tick in range(20):
+    # Observe and act only when a new observation arrives on the tick
+    if info["new_observation"]:
+        agent, action, metrics = agent.step(obs)
+
+    # Environment advances by 1 tick
+    obs, env_state, reward, done, info = env.step(env_state, action)
 ```
 
-Now, we can define the time, `dt`, that the simulator should advance as a consequence of the problem setting we create.
-In the environment's step function, the optional kwarg `dt` is added to set the magnitude of the advance in ticks (an integer):
+![Asynchronous agent-environment loop](imgs/async_agent_step.svg)
+
+## The agent could update instead of waiting
+
+Ticks can also help us describe ways that algorithms could interleave communication and computation.
+In the figure above, the agent waits 1 tick while the environment steps.
+Instead of waiting for the environment to respond, the agent could update asynchronously from the environment step.
+
 ```python
-for tick in range(num_ticks):
-    ... = agent.step(obs, rng)
-    ... = async_env.step(..., dt=1) # 1 tick
+prev_obs = None
+
+for tick in range(20):
+    if info["new_observation"]:
+        # Observe and act only when a new observation arrives on the tick
+        agent, action, metrics = agent.step(obs)
+    elif prev_obs is not None:
+        # Update once a full transition exists
+        agent, metrics = agent.update(prev_obs, prev_action, reward, obs, done)
+
+    # Environment advances by 1 tick
+    next_obs, env_state, reward, done, info = env.step(env_state, action)
+    if info["new_observation"]:
+        prev_obs, prev_action, obs = obs, action, next_obs
 ```
 
-By default, `dt` is set to one to preserve the synchronised setting.
-Setting `dt` to zero means that either the environment waits for the agent, or, equivalently, the agent's computation is instantaneous.
-In our example, we set `dt` to take one tick:
+![Asynchronous agent-environment loop non-blocking update](imgs/async_agent_step_update.svg)
 
-![Processing time dt = 1 tick with action wait](imgs/dt1_action_wait.svg)
+## When the agent slows down
 
+Notice, that the agent only updated when it had a tuple of experience. 
+But normally, algorithms in deep RL require many tuples of experience, creating what is called a "batched update", and takes much more time to process.
+If the agent's update takes 4 ticks, then the environment continues stepping.
+We use the `dt` kwarg in `env.step(..., dt=6)` to set the time the agent takes to compute its action.
 
-If we want to simulate that the agent took longer to process:
 ```python
-for tick in range(num_ticks):
-    ... = agent.step(obs, rng); agent_process_and_act_dt = 2 # 2 ticks
-    ... = async_env.step(..., dt=agent_process_and_act_dt)
+dt = 0
+
+for _ in range(10):
+    # Observe and act
+    agent, action, metrics = agent.step(obs)
+    dt += 2
+
+    # Environment advances by dt ticks, then reset dt
+    next_obs, env_state, reward, done, info = env.step(env_state, action, dt=dt)
+    dt = 0
+
+    # Run a slower update that adds ticks to the next environment step
+    agent, metrics = agent.update(obs, action, reward, next_obs, done)
+    dt += 4
+    obs = next_obs
 ```
 
-![Processing time dt = 2 ticks arriving just in time](imgs/dt2_just_in_time.svg)
+![Asynchronous loop with a slower update](imgs/async_agent_slow_update.svg)
 
-## Using the timeline helper
+As we can see, the environment continued stepping, so what did the environment step with? 
+In reinforcement learning, normally we would not like to make assumptions about what an environment will afford an agent, as this undermines the goal of developing general-purpose algorithms. 
+However, to show a failure case in all off-the-shelf algorithms, we use `repeat_last` when there is no no-op action, or use the no-op action when available.
+It is not immediately clear which is preferable, as when the agent is sometimes slow, repeating actions can cause the agent to move much further than expected.
+However, if repeating the action is sensible, we offer this as a convenience:
 
-The agent consists of processes that take time to execute.
-
-A model-free agent has three main processes: 
-1. `perceive`: perceiving the world, converting its inputs into a compact representation.
-2. `act`: choosing an action, using the representation to select an action, this executes the policy.
-3. `learn`: learning from real experience, collecting a tuple containing an observation, the agent's action selection, the next observation, and the reward.
-
-
-![Functional Common Model of an Agent](imgs/functional_common_model_of_an_agent.svg)
-
-
-We include a helper called `timeline` that visualises a workload for you. 
-You pass in a dictionary containing whether a process is running or not, as well as other kwargs to visualise more information over the timeline.
 ```python
-env_step_ticks = 10
-process_ranges = {
-    "perceive": (0, 3),
-    "act": (3, 5),
-    "learn": (5, 7),
-}
+# Valid: synchronous by default, so agent and environment stay in sync
+env = AsyncEnvironment(cartpole)
 
-async_env = AsyncEnvironment(cartpole, environment_tick_rate=1, agent_tick_rate=env_step_ticks)
-obs, env_state = async_env.reset(reset_key, env_params)
-timeline = Timeline(step_duration=2)
+# Valid for single-tick stepping, but dt > 1 raises ValueError without default_action
+env = AsyncEnvironment(cartpole, ticks_per_step=2, step_duration=1)
+env.step(env_state, action, dt=2)  # Raises ValueError
 
-for step_index in range(num_steps):
-    agent, action, metrics, rng = agent.step(obs, rng)
-    obs, env_state, reward, done, info = async_env.step(step_key, env_state, action, env_params, dt=env_step_ticks)
-    timeline(process_ranges, dt=env_step_ticks, info=info)
+# Valid: step with an explicit no-op action (Acrobot-v1 action 1 applies no torque)
+env = AsyncEnvironment(acrobot, ticks_per_step=2, step_duration=1, default_action=1)
 
-timeline.plot("timeline.pdf")
+# Valid: store and replay the last action from the agent
+env = AsyncEnvironment(cartpole, ticks_per_step=2, step_duration=1, default_action="repeat_last")
 ```
 
-![Timeline helper output](imgs/timeline_helper_example.svg)
-
-
-## Simulating single-threaded and multi-threaded agents
-
-The simulator only defines the resolution of time, via changing the tick rate of the agent and the environment.
-Defining the agent's workload, and how that is executed over time (ticks) is up to the user. 
-
-We provide a number of prototypical examples that orchestrate the agent processing asynchronously over time.
-While initially this lets the agent interface with the AsynchronousEnvironment, where this setting is simulated, the orchestration code is also needed for the real setting.
-We provide a number of examples as `Mixins` on the `AsyncAgentInterface` class. 
-
-It is most common for agents to be defined as a single-threaded blocking workload, where the agent waits until new data arrives:
-
-![Single-threaded blocking timeline](imgs/single_threaded_blocking.svg)
-
-With the `SingleThreadedNonBlocking` mixin, shown below, we invoke the agent's update immediately after acting, using the idle time in the previous diagram:
-
-![Single-threaded non-blocking timeline](imgs/single_threaded_non_blocking.svg)
-
-A common way to deal with delays is to execute the agent across more computational resources, such as a CPU and GPU, so we can simulate the following dual-process workload:
-
-![Dual-process Policy and Learner timeline](imgs/dual_process.svg)
-
-In a multi-process scenario, it is important to develop algorithms that handle issues commonly studied in the asynchronous setting (i.e., studied in distributed systems), and so we show that an update can arrive late:
-
-![Dual-process with late weight update](imgs/late_update_off_policy.svg)
-
-We can also see that a transition is unintentionally generated that is off-policy, which is detected due to separating: functions, data, and scheduling.
-
-`AgentAsyncInterface` adds per-process timing, reusable agent designs, XLA tick pricing, and automatic timeline flags on top of `AsyncEnvironment`.
-We provide a number of example methods, like `perceive`, `act`, `learn`, and `planning`.
-
-In the `src/algs/` folder, we provide a number of model-free and model-based methods, and separate their 
-
+To shed light on what happens during the update, we can use the `Timeline` helper to visualise active processes and record the tick each object is created.
 
 ```python
-from algs.ppo import AsyncPPO
+from async_rl import Timeline
 
-async_env = AsyncEnvironment(cartpole, environment_tick_rate=1, agent_tick_rate=4)
-obs, env_state = async_env.reset(reset_key, env_params)
-reward, done, info = 0.0, False, {"obs_ready": True}
+env = Timeline(env)
+mode, ticks_left = "agent_step", 1
+obs_tick, action_tick, update_tick = 0, None, None
 
-agent, rng = AsyncPPO.init(config, action_dim, obs.shape, rng)
+for tick in range(8):
+    # Run the active mode, record object creation ticks, and pick the next mode
+    match mode:
+        case "agent_step":
+            agent, action, metrics = agent.step(obs)
+            action_tick = tick + 1
+            next_mode, ticks_left = "update", 3
+        case "update":
+            ticks_left -= 1
+            if ticks_left == 0:
+                agent, metrics = agent.update(prev_obs, action, reward, obs, done)
+                update_tick = tick + 1
+            next_mode = "agent_step" if ticks_left == 0 else "update"
 
-for tick in range(num_ticks):
-    agent, action, dt, metrics, rng = agent.step(obs, reward, done, info, rng)
-    obs, env_state, reward, done, info = async_env.step(step_key, env_state, action, env_params, dt=dt)
-    timeline(
-        {
-            "perceive": agent.perceive.active,
-            "act": agent.act.active,
-            "update": agent.background_plan.active,
-        },
-        dt=dt,
-        info=info,
+    # Record active processes and creation ticks, then advance the environment by 1 tick
+    env.timeline_record(
+        {"agent_step": mode == "agent_step", "update": mode == "update"},
+        created_at={"obs": obs_tick, "action": action_tick, "update": update_tick},
     )
+    prev_obs = obs
+    obs, env_state, reward, done, info = env.step(env_state, action)
+    if info["new_observation"]:
+        obs_tick = tick + 1
+    mode = next_mode
 
-timeline.plot("timeline.pdf")
+env.plot("imgs/timeline_slow_update.svg")
 ```
 
-Model-based agents model interaction with the agent and the environment. 
-For example, a model can help to select an actions at decision time (a.k.a., search or decision-time planning).
-Additionally, a model can store experiences used for updating the agent, it is common to use a non-parameterised model (a.k.a., experience replay buffers) which only return actual experience, or a parameterised model when generalisation is desired (a.k.a. a generative model). 
-It is common to fold the non-parameterised model into the model-free agent's learning step to generalise learning from one tuple of experience to a buffer containing experiences. 
-And so, the processes we add to model-based methods are:
-1. `(decision-time) planning`: improve the policy's selection over actions at decision time.
-2. `(background) planning`: performing policy improvement, e.g., updating the policies parameters. 
-
-![Model-based agent timeline with Main and Background planning](imgs/model_based_agent.svg)
+![Timeline of slow update](imgs/timeline_slow_update.svg)

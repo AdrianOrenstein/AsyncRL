@@ -1,30 +1,141 @@
-"""Asynchronous agent interface separating execution from scheduling."""
-
 from __future__ import annotations
 
 from collections.abc import Callable
+from functools import cache
 from typing import Any, ClassVar, Literal
 
 import jax
 import jax.numpy as jnp
 from flax import struct
-from sim.sim import EnvObservation, EnvTransition, TimedMethod, timed_method
 
 from interfaces.sync_interface import Agent
+
+EnvTransition = tuple[jax.Array, jax.Array, jax.Array, dict[str, Any]]
+
+
+@struct.dataclass
+class TimedMethod:
+    """JAX PyTree tracking one delayed computation with start, step, ticks_left, and cancel."""
+
+    # Last completed value visible to the agent.
+    value: Any
+
+    # New value kept hidden while ticks_left is above 0.
+    pending: Any
+
+    # Integer ticks left before pending replaces value (0 means idle).
+    ticks_left: jax.Array
+
+    # Default tick cost used when start omits t.
+    default_ticks: jax.Array
+
+    # True on ticks where step subtracted 1 from a positive ticks_left.
+    active: jax.Array
+
+    # True on ticks where cancel dropped an active countdown.
+    discarded: jax.Array
+
+    @classmethod
+    def init(cls, initial_value: Any, default_ticks: int | jax.Array = 0) -> TimedMethod:
+        """Initialize an idle TimedMethod with initial_value and default_ticks."""
+        return cls(
+            value=initial_value,
+            pending=initial_value,
+            ticks_left=jnp.int32(0),
+            default_ticks=jnp.int32(default_ticks),
+            active=jnp.bool_(False),
+            discarded=jnp.bool_(False),
+        )
+
+    def clear_tick_flags(self) -> TimedMethod:
+        """Clear per-tick timeline flags at the start of a new tick."""
+        return self.replace(active=jnp.bool_(False), discarded=jnp.bool_(False))
+
+    def start(self, pending_value: Any, t: int | jax.Array | None = None) -> TimedMethod:
+        """Store pending_value and set ticks_left to t (or default_ticks when t is None)."""
+        ticks = self.default_ticks if t is None else jnp.int32(t)
+        ticks = jnp.maximum(jnp.int32(0), ticks)
+        instant = ticks == 0
+        next_value = jax.lax.cond(instant, lambda _: pending_value, lambda _: self.value, None)
+        return self.replace(
+            value=next_value,
+            pending=pending_value,
+            ticks_left=ticks,
+            active=jnp.bool_(False),
+            discarded=jnp.bool_(False),
+        )
+
+    def step(self, ticks: int | jax.Array = 1) -> tuple[TimedMethod, jax.Array]:
+        """Subtract ticks when ticks_left is above 0 and reveal pending at 0."""
+        was_active = self.ticks_left > 0
+        next_ticks = jnp.maximum(jnp.int32(0), self.ticks_left - jnp.int32(ticks))
+        finished_now = was_active & (next_ticks == 0)
+        next_value = jax.lax.cond(finished_now, lambda _: self.pending, lambda _: self.value, None)
+        updated = self.replace(
+            value=next_value,
+            ticks_left=next_ticks,
+            active=was_active,
+        )
+        return updated, finished_now
+
+    def cancel(self) -> TimedMethod:
+        """Reset ticks_left to 0, drop pending, and mark a discard when active."""
+        was_active = self.ticks_left > 0
+        return self.replace(
+            pending=self.value,
+            ticks_left=jnp.int32(0),
+            active=jnp.bool_(False),
+            discarded=was_active,
+        )
+
+
+def clear_all_tick_flags(timers: dict[str, TimedMethod]) -> dict[str, TimedMethod]:
+    """Reset active and discarded timeline flags across every timer at the start of a tick."""
+    return {name: timer.clear_tick_flags() for name, timer in timers.items()}
+
+
+def replace_missed_interaction(
+    previous_transition: EnvTransition,
+    next_transition: EnvTransition,
+    env_steps: jax.Array,
+    agent_discount_factor: float | jax.Array,
+) -> EnvTransition:
+    """Replace the pending observation and reward with the newest environment step."""
+    del env_steps, agent_discount_factor
+    _, _, previous_done, _ = previous_transition
+    observation, reward, done, info = next_transition
+    return observation, reward, previous_done | done, info
+
+
+def accumulate_discounted_reward(
+    previous_transition: EnvTransition,
+    next_transition: EnvTransition,
+    env_steps: jax.Array,
+    agent_discount_factor: float | jax.Array,
+) -> EnvTransition:
+    """Keep the newest observation while discounting and summing missed rewards."""
+    _, previous_reward, previous_done, _ = previous_transition
+    observation, reward, done, info = next_transition
+    discount = agent_discount_factor ** env_steps.astype(jnp.float32)
+    return (
+        observation,
+        previous_reward + discount * reward,
+        previous_done | done,
+        info,
+    )
 
 
 @struct.dataclass
 class AgentAsyncInterface(Agent):
-    """Agent subclass adding scheduling, timed-method hooks, and XLA or wall-clock tick accounting."""
+    """Agent subclass adding scheduling, per-method countdowns, and XLA tick pricing."""
 
-    # Name of the timer carrying learning updates ("background_plan" for batched, "learn" for streaming).
+    # Name of the countdown carrying learning updates ("background_plan" for batched, "learn" for streaming).
     _update_timer_name: ClassVar[str] = "background_plan"
 
-    # Sequential tick pricing and optional real wall-clock timer (for example, timeit.default_timer).
-    stage_ticks: dict[str, int] = struct.field(pytree_node=False, kw_only=True, default_factory=dict)
-    timer: Callable[[], float] | None = struct.field(pytree_node=False, kw_only=True, default=None)
+    # When True, a newly committed update waits until the active perceive/act decision finishes before blocking.
+    _defer_update_until_acted: ClassVar[bool] = False
 
-    # Per-method timers supporting start, step, ticks_left, cancel, and timeline flags.
+    # Per-method countdowns supporting start, step, ticks_left, cancel, and timeline flags.
     timers: dict[str, TimedMethod] = struct.field(kw_only=True, default_factory=dict)
 
     # Last completed agent_state and decision stored for committing transitions on the next ready observation.
@@ -40,53 +151,19 @@ class AgentAsyncInterface(Agent):
     pending_duration: jax.Array = struct.field(kw_only=True, default_factory=lambda: jnp.int32(0))
 
     # Agent-side configuration hooks for missed-interaction reward accumulation.
+    use_semi_mdp: bool = struct.field(pytree_node=False, kw_only=True, default=False)
     agent_discount_factor: float = struct.field(pytree_node=False, kw_only=True, default=1.0)
-    on_missed_interaction: Callable[..., EnvTransition] | None = struct.field(
-        pytree_node=False, kw_only=True, default=None
+    on_missed_interaction: Callable[..., EnvTransition] = struct.field(
+        pytree_node=False, kw_only=True, default=accumulate_discounted_reward
     )
-
-    @property
-    def ran_perceive(self) -> jax.Array:
-        """True on ticks where perceive stepped."""
-        return self.timers["perceive"].active
-
-    @property
-    def ran_act(self) -> jax.Array:
-        """True on ticks where act stepped."""
-        return self.timers["act"].active
-
-    @property
-    def ran_search(self) -> jax.Array:
-        """True on ticks where decision_time_plan stepped (False when absent)."""
-        if "decision_time_plan" not in self.timers:
-            return jnp.bool_(False)
-        return self.timers["decision_time_plan"].active
-
-    @property
-    def ran_update(self) -> jax.Array:
-        """True on ticks where the active update timer (background_plan or learn) stepped."""
-        return self.timers[self._update_timer_name].active
-
-    @property
-    def discarded_update(self) -> jax.Array:
-        """True on ticks where the active update timer was cancelled."""
-        return self.timers[self._update_timer_name].discarded
 
     @property
     def _update_timer(self) -> TimedMethod:
         return self.timers[self._update_timer_name]
 
-    def _start_update_timer(self, pending_value: Any, t: int | jax.Array | None = None) -> AgentAsyncInterface:
-        updated = self._update_timer.start(pending_value, t=t)
-        return self.replace(timers={**self.timers, self._update_timer_name: updated})
-
-    def _cancel_update_timer(self) -> AgentAsyncInterface:
-        updated = self._update_timer.cancel()
-        return self.replace(timers={**self.timers, self._update_timer_name: updated})
-
     @property
     def workload_ticks(self) -> dict[str, jax.Array]:
-        """Default tick durations configured on each timer."""
+        """Default tick durations configured on each countdown."""
         return {name: timer.default_ticks for name, timer in self.timers.items()}
 
     @property
@@ -97,59 +174,72 @@ class AgentAsyncInterface(Agent):
             return decision_action
         return jnp.where(self.has_previous, decision_action, jnp.asarray(self.busy_action, dtype=decision_action.dtype))
 
-    @timed_method
+    def _start_timer(self, name: str, pending_value: Any, t: int | jax.Array | None = None) -> AgentAsyncInterface:
+        updated = self.timers[name].start(pending_value, t=t)
+        return self.replace(timers={**self.timers, name: updated})
+
+    def _step_timer(self, name: str, ticks: int | jax.Array = 1) -> tuple[AgentAsyncInterface, jax.Array]:
+        updated, finished = self.timers[name].step(ticks)
+        return self.replace(timers={**self.timers, name: updated}), finished
+
+    def _cancel_timer(self, name: str) -> AgentAsyncInterface:
+        updated = self.timers[name].cancel()
+        return self.replace(timers={**self.timers, name: updated})
+
+    def _start_update_timer(self, pending_value: Any, t: int | jax.Array | None = None) -> AgentAsyncInterface:
+        return self._start_timer(self._update_timer_name, pending_value, t=t)
+
+    def _start_update(self, payload: Any) -> AgentAsyncInterface:
+        """Start the update countdown with payload and install immediately when ticks_left is 0."""
+        started = self._start_update_timer(payload)
+        installed = jax.lax.cond(
+            started._update_timer.ticks_left > 0,
+            lambda item: item,
+            lambda item: item._install_background_plan(),
+            started,
+        )
+        return installed.replace(has_previous=jnp.bool_(False))
+
+    def _cancel_update_timer(self) -> AgentAsyncInterface:
+        return self._cancel_timer(self._update_timer_name)
+
     def perceive(self, observation: Any) -> tuple[AgentAsyncInterface, Any]:
         """Construct agent_state from the environment observation."""
-        return self, observation.observation if isinstance(observation, EnvObservation) else observation
+        return self, observation
 
-    @timed_method
     def decision_time_plan(self, agent_state: Any, rng: jax.Array) -> tuple[AgentAsyncInterface, Any, jax.Array]:
         """Perform decision-time search or planning using agent_state."""
         return self, agent_state, rng
 
-    @timed_method
     def act(self, agent_state: Any, rng: jax.Array) -> tuple[AgentAsyncInterface, Any, jax.Array]:
         """Select a decision from agent_state and return (agent, decision, rng)."""
         del agent_state
         return self, self.previous_decision, rng
 
-    @timed_method
     def learn(self, agent_state: Any, observation: Any, rng: jax.Array) -> tuple[AgentAsyncInterface, Any, jax.Array]:
         """Perform streaming experiential learning from real experience."""
         del agent_state, observation
         return self, self._empty_learn_metrics(), rng
 
-    @timed_method
     def background_plan(self, rng: jax.Array) -> tuple[AgentAsyncInterface, Any, jax.Array]:
         """Perform batched background planning or updates."""
         return self, self._empty_plan_metrics(), rng
 
-    def stage_active(self, label: str) -> Any:
-        """Return whether a stage executes on this step."""
-        del label
-        return True
-
-    def _timed(
+    def _tick_pricing_calls(
         self,
-        timeline: dict[str, tuple[Any, Any]],
-        cursor: Any,
-        origin: Any,
-        label: str,
-        stage_fn: Callable[..., Any],
-        *args: Any,
-    ) -> tuple[Any, Any]:
-        """Execute one Common Model stage and record its (start, end) interval in timeline."""
-        if self.timer is not None:
-            start_time = self.timer() - origin
-            result = stage_fn(*args)
-            end_time = self.timer() - origin
-            timeline[label] = (start_time, end_time)
-            return result, end_time
-
-        result = stage_fn(*args)
-        stage_duration = jnp.where(self.stage_active(label), jnp.int32(self.stage_ticks.get(label, 0)), jnp.int32(0))
-        timeline[label] = (cursor, cursor + stage_duration)
-        return result, cursor + stage_duration
+        sample_observation: Any,
+        rng: jax.Array,
+    ) -> dict[str, tuple[Callable[..., Any], tuple[Any, ...]]]:
+        """Return named (fn, args) entries compiled and priced in estimate_ticks."""
+        agent, sample_agent_state = self.perceive(sample_observation)
+        agent_class = type(self)
+        return {
+            "perceive": (agent_class.perceive, (self, sample_observation)),
+            "learn": (agent_class.learn, (agent, sample_agent_state, sample_observation, rng)),
+            "background_plan": (agent_class.background_plan, (agent, rng)),
+            "decision_time_plan": (agent_class.decision_time_plan, (agent, sample_agent_state, rng)),
+            "act": (agent_class.act, (agent, sample_agent_state, rng)),
+        }
 
     def estimate_ticks(
         self,
@@ -158,19 +248,22 @@ class AgentAsyncInterface(Agent):
         metric: Literal["kernels", "bytes", "flops"] = "kernels",
     ) -> AgentAsyncInterface:
         """Compile each Common Model method individually outside jit and cache relative integer ticks."""
-        agent, sample_agent_state = self.perceive(sample_observation)
-        agent_class = type(self)
-        named_calls = {
-            "perceive": (agent_class.perceive, (self, sample_observation)),
-            "learn": (agent_class.learn, (agent, sample_agent_state, sample_observation, rng)),
-            "background_plan": (agent_class.background_plan, (agent, rng)),
-            "decision_time_plan": (agent_class.decision_time_plan, (agent, sample_agent_state, rng)),
-            "act": (agent_class.act, (agent, sample_agent_state, rng)),
-        }
         from async_rl.helpers.cost_helpers import estimate_annotation_ticks
 
-        relative_ticks, _ = estimate_annotation_ticks(named_calls, metric=metric)
-        return self.replace(stage_ticks=relative_ticks)
+        relative_ticks, _ = estimate_annotation_ticks(
+            self._tick_pricing_calls(sample_observation, rng),
+            metric=metric,
+        )
+        if self.timers:
+            updated_timers = {
+                name: timer.replace(default_ticks=jnp.int32(relative_ticks[name]))
+                for name, timer in self.timers.items()
+            }
+        else:
+            updated_timers = {
+                name: TimedMethod.init(jnp.int32(0), default_ticks=ticks) for name, ticks in relative_ticks.items()
+            }
+        return self.replace(timers=updated_timers)
 
     def _action_from_decision(self, decision: Any) -> Any:
         return decision
@@ -181,16 +274,29 @@ class AgentAsyncInterface(Agent):
     def _empty_plan_metrics(self) -> Any:
         return {}
 
+    @classmethod
+    def _update_period_from_config(cls, config: Any) -> int:
+        del config
+        return 1
+
+    def _update_period(self) -> int:
+        return 1
+
+    def _schedule_cursor(self) -> jax.Array:
+        return jnp.int32(0)
+
     def _inference_ticks_total(self) -> jax.Array:
-        total = self.perceive.default_ticks + self.act.default_ticks
-        if "decision_time_plan" in self.timers:
-            total = total + self.decision_time_plan.default_ticks
+        total = jnp.int32(0)
+        for name in ("perceive", "decision_time_plan", "act"):
+            if name in self.timers:
+                total = total + self.timers[name].default_ticks
         return total
 
     def _inference_in_progress(self) -> jax.Array:
-        in_progress = (self.perceive.ticks_left > 0) | (self.act.ticks_left > 0)
-        if "decision_time_plan" in self.timers:
-            in_progress = in_progress | (self.decision_time_plan.ticks_left > 0)
+        in_progress = jnp.bool_(False)
+        for name in ("perceive", "decision_time_plan", "act"):
+            if name in self.timers:
+                in_progress = in_progress | (self.timers[name].ticks_left > 0)
         return in_progress
 
     def _inference_blocked(self) -> jax.Array:
@@ -201,50 +307,51 @@ class AgentAsyncInterface(Agent):
 
     def _commit_transition(
         self,
-        observation: EnvObservation,
+        observation: Any,
         rng: jax.Array,
     ) -> tuple[AgentAsyncInterface, Any, Any, jax.Array]:
-        """Algorithm hook called when obs_ready completes a pending transition."""
+        """Algorithm hook called when new_observation completes a pending transition."""
         del observation
         return self, self._empty_learn_metrics(), self._empty_plan_metrics(), rng
 
     def _promote_decision(self) -> AgentAsyncInterface:
         return self.replace(
-            previous_agent_state=self.perceive.value,
-            previous_decision=self.act.value,
+            previous_agent_state=self.timers["perceive"].value,
+            previous_decision=self.timers["act"].value,
             has_previous=jnp.bool_(True),
         )
 
-    def _fold_and_commit(
+    def _pause_started_update(self, was_updating: jax.Array) -> AgentAsyncInterface:
+        del was_updating
+        return self
+
+    def _fold_observation(
         self,
-        observation: EnvObservation,
-        rng: jax.Array,
-    ) -> tuple[AgentAsyncInterface, Any, Any, jax.Array]:
-        """Fold missed rewards on obs_ready and call _commit_transition when inference is free."""
-        obs_ready = jnp.bool_(observation.obs_ready)
-        reward = jnp.float32(observation.reward)
-        terminated = jnp.bool_(observation.terminated)
-        truncated = jnp.bool_(observation.truncated)
-        empty_learn = self._empty_learn_metrics()
-        empty_plan = self._empty_plan_metrics()
+        observation: Any,
+        reward: Any,
+        done: Any,
+        info: dict[str, Any],
+    ) -> AgentAsyncInterface:
+        """Fold missed reward, termination flags, and duration on new_observation without starting updates."""
+        new_observation = jnp.bool_(info.get("new_observation", True))
+        reward_val = jnp.float32(reward)
+        truncated = jnp.bool_(info.get("truncated", False))
+        terminated = jnp.bool_(done) & (~truncated)
 
         def _fold(agent: AgentAsyncInterface) -> AgentAsyncInterface:
             already_done = agent.pending_terminated | agent.pending_truncated
-            if agent.on_missed_interaction is None:
-                discount = jnp.float32(agent.agent_discount_factor) ** agent.pending_duration.astype(jnp.float32)
-                accumulated_reward = agent.pending_reward + discount * reward
-            else:
-                _, encoded_obs = agent.perceive(observation)
-                previous_transition: EnvTransition = (encoded_obs, agent.pending_reward, already_done, {})
-                next_transition: EnvTransition = (encoded_obs, reward, terminated | truncated, {})
-                _, accumulated_reward, _, _ = agent.on_missed_interaction(
-                    previous_transition,
-                    next_transition,
-                    agent.pending_duration,
-                    jnp.float32(agent.agent_discount_factor),
-                )
+            previous_transition: EnvTransition = (observation, agent.pending_reward, already_done, {})
+            next_transition: EnvTransition = (observation, reward_val, terminated | truncated, {})
+            _, accumulated_reward, _, _ = agent.on_missed_interaction(
+                previous_transition,
+                next_transition,
+                agent.pending_duration,
+                jnp.float32(agent.agent_discount_factor),
+            )
             next_reward = jnp.where(
-                agent.pending_duration == 0, reward, jnp.where(already_done, agent.pending_reward, accumulated_reward)
+                agent.pending_duration == 0,
+                reward_val,
+                jnp.where(already_done, agent.pending_reward, accumulated_reward),
             )
             next_duration = jnp.where(already_done, agent.pending_duration, agent.pending_duration + jnp.int32(1))
             # Freeze terminal flags once an episode ends so auto-reset steps do not corrupt a pending transition.
@@ -257,6 +364,20 @@ class AgentAsyncInterface(Agent):
                 pending_duration=next_duration,
             )
 
+        should_fold = new_observation & (self.has_previous | self._inference_in_progress())
+        return jax.lax.cond(should_fold, _fold, lambda unchanged: unchanged, self)
+
+    def _commit_ready_transition(
+        self,
+        observation: Any,
+        new_observation: jax.Array,
+        rng: jax.Array,
+    ) -> tuple[AgentAsyncInterface, Any, Any, jax.Array]:
+        """Commit the folded transition when new_observation arrives and inference is unblocked."""
+        empty_learn = self._empty_learn_metrics()
+        empty_plan = self._empty_plan_metrics()
+        was_updating = self._update_timer.ticks_left > 0 if self._defer_update_until_acted else jnp.bool_(False)
+
         def _do_commit(carry: tuple[AgentAsyncInterface, jax.Array]) -> tuple[AgentAsyncInterface, Any, Any, jax.Array]:
             agent, key = carry
             agent, learn_metrics, plan_metrics, key = agent._commit_transition(observation, key)
@@ -266,35 +387,28 @@ class AgentAsyncInterface(Agent):
                 pending_truncated=jnp.bool_(False),
                 pending_duration=jnp.int32(0),
             )
+            if self._defer_update_until_acted:
+                agent = agent._pause_started_update(was_updating)
             return agent, learn_metrics, plan_metrics, key
 
-        def _on_obs_ready(
-            carry: tuple[AgentAsyncInterface, jax.Array],
-        ) -> tuple[AgentAsyncInterface, Any, Any, jax.Array]:
-            agent, key = carry
-            should_fold = agent.has_previous | agent._inference_in_progress()
-            agent = jax.lax.cond(should_fold, _fold, lambda unchanged: unchanged, agent)
-            should_commit = agent.has_previous & (~agent._inference_blocked())
-            return jax.lax.cond(
-                should_commit,
-                _do_commit,
-                lambda unchanged: (unchanged[0], empty_learn, empty_plan, unchanged[1]),
-                (agent, key),
-            )
-
+        should_commit = new_observation & self.has_previous & (~self._inference_blocked())
         return jax.lax.cond(
-            obs_ready,
-            _on_obs_ready,
+            should_commit,
+            _do_commit,
             lambda unchanged: (unchanged[0], empty_learn, empty_plan, unchanged[1]),
             (self, rng),
         )
 
     def _launch_act(self, rng: jax.Array) -> tuple[AgentAsyncInterface, jax.Array]:
-        act_input = self.decision_time_plan.value if "decision_time_plan" in self.timers else self.perceive.value
+        act_input = (
+            self.timers["decision_time_plan"].value
+            if "decision_time_plan" in self.timers
+            else self.timers["perceive"].value
+        )
         agent, decision, rng = self.act(act_input, rng)
-        agent = agent.act.start(decision)
+        agent = agent._start_timer("act", decision)
         agent = jax.lax.cond(
-            agent.act.ticks_left == 0,
+            agent.timers["act"].ticks_left == 0,
             lambda target: target._promote_decision(),
             lambda target: target,
             agent,
@@ -304,104 +418,87 @@ class AgentAsyncInterface(Agent):
     def _launch_search_or_act(self, rng: jax.Array) -> tuple[AgentAsyncInterface, jax.Array]:
         if "decision_time_plan" not in self.timers:
             return self._launch_act(rng)
-        agent, plan_value, rng = self.decision_time_plan(self.perceive.value, rng)
-        agent = agent.decision_time_plan.start(plan_value)
+        agent, plan_value, rng = self.decision_time_plan(self.timers["perceive"].value, rng)
+        agent = agent._start_timer("decision_time_plan", plan_value)
         return jax.lax.cond(
-            agent.decision_time_plan.ticks_left == 0,
+            agent.timers["decision_time_plan"].ticks_left == 0,
             lambda inner: inner[0]._launch_act(inner[1]),
             lambda inner: inner,
             (agent, rng),
         )
 
-    def _step_inference(self, observation: EnvObservation, rng: jax.Array) -> tuple[AgentAsyncInterface, jax.Array]:
-        """Advance one tick of perceive -> [decision_time_plan] -> act using start, step, and ticks_left."""
-        has_search = "decision_time_plan" in self.timers
+    def _start_perceive(self, observation: Any, rng: jax.Array) -> tuple[AgentAsyncInterface, jax.Array]:
+        agent, agent_state = self.perceive(observation)
+        agent = agent._start_timer("perceive", agent_state)
+        return jax.lax.cond(
+            agent.timers["perceive"].ticks_left == 0,
+            lambda inner: inner[0]._launch_search_or_act(inner[1]),
+            lambda inner: inner,
+            (agent, rng),
+        )
+
+    def _step_inference(
+        self, observation: Any, new_observation: jax.Array, rng: jax.Array
+    ) -> tuple[AgentAsyncInterface, jax.Array]:
+        """Step perceive -> [decision_time_plan] -> act by one tick, starting perceive when idle."""
+        should_start = new_observation & (~self._inference_in_progress())
+        agent, rng = jax.lax.cond(
+            should_start,
+            lambda inner: inner[0]._start_perceive(observation, inner[1]),
+            lambda inner: inner,
+            (self, rng),
+        )
 
         def _step_perceive(carry: tuple[AgentAsyncInterface, jax.Array]) -> tuple[AgentAsyncInterface, jax.Array]:
-            agent, key = carry
-            agent, perceive_done = agent.perceive.step(1)
+            cur, key = carry
+            cur, done_flag = cur._step_timer("perceive", 1)
             return jax.lax.cond(
-                perceive_done,
+                done_flag,
                 lambda inner: inner[0]._launch_search_or_act(inner[1]),
                 lambda inner: inner,
-                (agent, key),
+                (cur, key),
             )
 
         def _step_search(carry: tuple[AgentAsyncInterface, jax.Array]) -> tuple[AgentAsyncInterface, jax.Array]:
-            agent, key = carry
-            agent, search_done = agent.decision_time_plan.step(1)
+            cur, key = carry
+            cur, done_flag = cur._step_timer("decision_time_plan", 1)
             return jax.lax.cond(
-                search_done,
+                done_flag,
                 lambda inner: inner[0]._launch_act(inner[1]),
                 lambda inner: inner,
-                (agent, key),
+                (cur, key),
             )
 
         def _step_act(carry: tuple[AgentAsyncInterface, jax.Array]) -> tuple[AgentAsyncInterface, jax.Array]:
-            agent, key = carry
-            agent, act_done = agent.act.step(1)
-            agent = jax.lax.cond(
-                act_done,
-                lambda target: target._promote_decision(),
-                lambda target: target,
-                agent,
-            )
-            return agent, key
+            cur, key = carry
+            cur, done_flag = cur._step_timer("act", 1)
+            cur = jax.lax.cond(done_flag, lambda target: target._promote_decision(), lambda target: target, cur)
+            return cur, key
 
-        def _start_perceive(carry: tuple[AgentAsyncInterface, jax.Array]) -> tuple[AgentAsyncInterface, jax.Array]:
-            agent, key = carry
-            agent, agent_state = agent.perceive(observation)
-            agent = agent.perceive.start(agent_state)
-
-            def _instant_perceive(
-                inner: tuple[AgentAsyncInterface, jax.Array],
-            ) -> tuple[AgentAsyncInterface, jax.Array]:
-                started, inner_key = inner[0]._launch_search_or_act(inner[1])
-                if has_search:
-                    return jax.lax.cond(
-                        started.decision_time_plan.ticks_left > 0,
-                        _step_search,
-                        lambda after_search: jax.lax.cond(
-                            after_search[0].act.ticks_left > 0,
-                            _step_act,
-                            lambda done_carry: done_carry,
-                            after_search,
-                        ),
-                        (started, inner_key),
-                    )
+        def _step_post_perceive(carry: tuple[AgentAsyncInterface, jax.Array]) -> tuple[AgentAsyncInterface, jax.Array]:
+            if "decision_time_plan" in self.timers:
                 return jax.lax.cond(
-                    started.act.ticks_left > 0,
-                    _step_act,
-                    lambda done_carry: done_carry,
-                    (started, inner_key),
-                )
-
-            return jax.lax.cond(
-                agent.perceive.ticks_left > 0,
-                _step_perceive,
-                _instant_perceive,
-                (agent, key),
-            )
-
-        def _when_idle(carry: tuple[AgentAsyncInterface, jax.Array]) -> tuple[AgentAsyncInterface, jax.Array]:
-            return jax.lax.cond(jnp.bool_(observation.obs_ready), _start_perceive, lambda unchanged: unchanged, carry)
-
-        def _not_perceiving(carry: tuple[AgentAsyncInterface, jax.Array]) -> tuple[AgentAsyncInterface, jax.Array]:
-            if has_search:
-                return jax.lax.cond(
-                    carry[0].decision_time_plan.ticks_left > 0,
+                    carry[0].timers["decision_time_plan"].ticks_left > 0,
                     _step_search,
-                    lambda inner: jax.lax.cond(inner[0].act.ticks_left > 0, _step_act, _when_idle, inner),
+                    lambda inner: jax.lax.cond(
+                        inner[0].timers["act"].ticks_left > 0, _step_act, lambda unchanged: unchanged, inner
+                    ),
                     carry,
                 )
-            return jax.lax.cond(carry[0].act.ticks_left > 0, _step_act, _when_idle, carry)
+            return jax.lax.cond(
+                carry[0].timers["act"].ticks_left > 0, _step_act, lambda unchanged: unchanged, carry
+            )
 
-        return jax.lax.cond(self.perceive.ticks_left > 0, _step_perceive, _not_perceiving, (self, rng))
+        return jax.lax.cond(
+            agent.timers["perceive"].ticks_left > 0,
+            _step_perceive,
+            _step_post_perceive,
+            (agent, rng),
+        )
 
     def _step_background_plan(self) -> AgentAsyncInterface:
-        """Advance the active update timer by one tick and install its result once ticks_left hits 0."""
-        updated_timer, update_done = self._update_timer.step(1)
-        agent = self.replace(timers={**self.timers, self._update_timer_name: updated_timer})
+        """Step the active update countdown by one tick and install its result once ticks_left hits 0."""
+        agent, update_done = self._step_timer(self._update_timer_name, 1)
         return jax.lax.cond(
             update_done,
             lambda target: target._install_background_plan(),
@@ -409,62 +506,67 @@ class AgentAsyncInterface(Agent):
             agent,
         )
 
+    def _step_update_if_active(self) -> AgentAsyncInterface:
+        return jax.lax.cond(
+            self._update_timer.ticks_left > 0,
+            lambda target: target._step_background_plan(),
+            lambda target: target,
+            self,
+        )
+
     def _finish_sim_tick(
         self,
         learn_metrics: Any,
         plan_metrics: Any,
         rng: jax.Array,
-    ) -> tuple[
-        AgentAsyncInterface, jax.Array, jax.Array, dict[str, Any], dict[str, tuple[jax.Array, jax.Array]], jax.Array
-    ]:
+    ) -> tuple[AgentAsyncInterface, Any, dict[str, Any], jax.Array]:
         metrics = {"learn": learn_metrics, "background_plan": plan_metrics}
-        timeline = {name: (jnp.int32(0), timer.active.astype(jnp.int32)) for name, timer in self.timers.items()}
-        return self, self.previous_action, jnp.int32(1), metrics, timeline, rng
-
-    def _sequential_step(
-        self,
-        observation: Any,
-        rng: jax.Array,
-    ) -> tuple[AgentAsyncInterface, Any, Any, dict[str, Any], dict[str, tuple[Any, Any]], jax.Array]:
-        """Execute one sequential timed step and return (agent, action, dt, metrics, timeline, rng)."""
-        timeline: dict[str, tuple[Any, Any]] = {}
-        origin = self.timer() if self.timer is not None else jnp.int32(0)
-        cursor: Any = 0.0 if self.timer is not None else jnp.int32(0)
-
-        (agent, agent_state), cursor = self._timed(timeline, cursor, origin, "perceive", self.perceive, observation)
-        (agent, learn_metrics, rng), cursor = agent._timed(
-            timeline, cursor, origin, "learn", agent.learn, agent_state, observation, rng
-        )
-        (agent, plan_metrics, rng), cursor = agent._timed(
-            timeline, cursor, origin, "background_plan", agent.background_plan, rng
-        )
-        (agent, agent_state, rng), cursor = agent._timed(
-            timeline, cursor, origin, "decision_time_plan", agent.decision_time_plan, agent_state, rng
-        )
-        (agent, decision, rng), cursor = agent._timed(timeline, cursor, origin, "act", agent.act, agent_state, rng)
-
-        metrics = {"learn": learn_metrics, "background_plan": plan_metrics}
-        step_ticks = cursor if self.timer is not None else jnp.maximum(jnp.int32(1), cursor)
-        return agent, agent._action_from_decision(decision), step_ticks, metrics, timeline, rng
+        return self, self.previous_action, metrics, rng
 
     def schedule(
         self,
         observation: Any,
+        new_observation: jax.Array,
         rng: jax.Array,
-    ) -> tuple[AgentAsyncInterface, Any, Any, dict[str, Any], dict[str, tuple[Any, Any]], jax.Array]:
+    ) -> tuple[AgentAsyncInterface, jax.Array]:
         """Defines when data is updated, such as the agent's weights or experience replay buffer, and controls when processing starts and ends."""
-        return self._sequential_step(observation, rng)
+        del observation, new_observation
+        return self, rng
 
     def step(
         self,
         observation: Any,
+        reward: Any,
+        done: Any,
+        info: dict[str, Any],
         rng: jax.Array,
-        use_schedule: bool = True,
-    ) -> tuple[AgentAsyncInterface, Any, Any, dict[str, Any], dict[str, tuple[Any, Any]], jax.Array]:
-        """Run one scheduled tick when use_schedule is True or one sequential timed step otherwise."""
-        if use_schedule:
-            return self.schedule(observation, rng)
-        return self._sequential_step(observation, rng)
+    ) -> tuple[AgentAsyncInterface, Any, dict[str, Any], jax.Array]:
+        """Defines what processes run and the data that they use, calling schedule for timing and data updates."""
+        new_observation = jnp.bool_(info.get("new_observation", True))
+        agent = self.replace(timers=clear_all_tick_flags(self.timers))
+        agent = agent._fold_observation(observation, reward, done, info)
+        agent, learn_metrics, plan_metrics, rng = agent._commit_ready_transition(observation, new_observation, rng)
+        agent, rng = agent.schedule(observation, new_observation, rng)
+        return agent._finish_sim_tick(learn_metrics, plan_metrics, rng)
 
 
-__all__ = ["AgentAsyncInterface"]
+@cache
+def compose_agent(
+    algorithm_cls: type[AgentAsyncInterface],
+    *design_classes: type[AgentAsyncInterface],
+) -> type[AgentAsyncInterface]:
+    """Compose an algorithm class with schedule and design classes into one cached PyTree class."""
+    bases = (*design_classes, algorithm_cls)
+    name = "".join(cls.__name__ for cls in bases)
+    return struct.dataclass(type(name, bases, {"__module__": algorithm_cls.__module__}))
+
+
+__all__ = [
+    "AgentAsyncInterface",
+    "EnvTransition",
+    "TimedMethod",
+    "accumulate_discounted_reward",
+    "clear_all_tick_flags",
+    "compose_agent",
+    "replace_missed_interaction",
+]

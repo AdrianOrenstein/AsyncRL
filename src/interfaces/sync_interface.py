@@ -1,5 +1,3 @@
-"""Functional Common Model of an Intelligent Agent base class."""
-
 from __future__ import annotations
 
 from typing import Any, ClassVar
@@ -19,9 +17,9 @@ class Agent:
         cls,
         agent_config: Any,
         action_dim: int,
-        continuous: bool,
         obs_shape: tuple[int, ...],
         rng: jax.Array,
+        continuous: bool = False,
     ) -> tuple[Agent, jax.Array]:
         """Construct the initial Agent PyTree instance and return (agent, rng)."""
         del agent_config, action_dim, continuous, obs_shape

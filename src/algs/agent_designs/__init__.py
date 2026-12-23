@@ -1,5 +1,3 @@
-"""Reusable asynchronous agent designs: scheduling, Semi-MDP discounting, and update observation."""
-
 from algs.agent_designs.multi_threaded_perceive_and_update import MultiThreadedPerceiveAndUpdate
 from algs.agent_designs.observe_update import ObserveUpdate, encode_update_schedule, schedule_bit_count
 from algs.agent_designs.semi_mdp import SemiMDP, accumulate_discounted_reward, replace_missed_interaction

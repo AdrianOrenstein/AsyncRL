@@ -1,9 +1,5 @@
-"""Record real JAX rollouts of all execution models and render code-driven timelines from disk."""
-
 from __future__ import annotations
 
-import os
-import sys
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
@@ -17,37 +13,9 @@ import tyro
 
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
-from algs.ppo import (
-    AsyncPPO,
-    MultiThreadedPPO,
-    SingleThreadedNonBlockingDropPPO,
-    SingleThreadedNonBlockingPPO,
-    SingleThreadedRescheduledPPO,
-    SingleThreadedStaleObsPPO,
-)
-from algs.qrc import (
-    AsyncQRC,
-    MultiThreadedQRC,
-    QRCConfig,
-    SingleThreadedNonBlockingDropQRC,
-    SingleThreadedNonBlockingQRC,
-    SingleThreadedRescheduledQRC,
-    SingleThreadedStaleObsQRC,
-)
-from algs.treeqn import (
-    AsyncTreeQN,
-    MultiThreadedTreeQN,
-    SingleThreadedNonBlockingDropTreeQN,
-    SingleThreadedNonBlockingTreeQN,
-    SingleThreadedRescheduledTreeQN,
-    SingleThreadedStaleObsTreeQN,
-    TreeQNConfig,
-)
 from matplotlib.patches import FancyArrowPatch, FancyBboxPatch
-from sim.sim import EnvObservation
-from src.configs.ExpConfig import ExpConfig
 
-from async_rl import AsyncEnvironment
+from async_rl.async_environment import AsyncEnvironment
 
 
 @dataclass(frozen=True)
@@ -76,8 +44,6 @@ class TimelinePlotArgs:
     """First tick shown on the timeline x-axis to trim identical warmup cycles."""
     width_inches: float = 6.5
     """Target figure width in inches matching the paper text width."""
-    config_path: Path = Path("/app/jax_reference/exp_configs/gymnax/ppo.yaml")
-    """Path to the base jax_reference PPO YAML configuration."""
     output_dir: Path = Path(__file__).resolve().parents[2] / "experiments" / "results"
     """Directory storing recorded traces and rendered vector timelines."""
     preview_png: Path | None = None
@@ -117,7 +83,7 @@ class _PanelData:
     """Recorded boolean traces and layout metadata for one timeline panel."""
 
     title: str
-    obs_ready: np.ndarray
+    new_observation: np.ndarray
     ran_perceive: np.ndarray
     ran_search: np.ndarray
     ran_act: np.ndarray
@@ -130,22 +96,21 @@ class _PanelData:
     original_update_label: str = "Original Update"
     show_theta: bool = False
     perceive_theta: np.ndarray | None = None
+    search_theta: np.ndarray | None = None
     act_theta: np.ndarray | None = None
     update_done_ticks: tuple[int, ...] = ()
     weight_swap_ticks: tuple[int, ...] = ()
+    agent_step_spans: tuple[tuple[int, int], ...] = ()
+    agent_step_label: str = "Agent Step"
+    policy_label: str = "Policy"
+    learner_label: str = "Learner"
 
 
 def _load_ppo_config(args: TimelinePlotArgs) -> Any:
-    """Load a compact jax_reference PPO config for timeline recording."""
-    overrides = [
-        f"agent_config.rollout_steps={args.rollout_steps}",
-        "agent_config.num_mini_batch=1",
-        "agent_config.actor_network_config.shared_weights_blocks=False",
-        "agent_config.actor_network_config.num_blocks=1",
-        "agent_config.critic_network_config.shared_weights_blocks=False",
-        "agent_config.critic_network_config.num_blocks=1",
-    ]
-    return ExpConfig.get_exp_configs(args.config_path, overrides).agent_config
+    """Build a compact PPO config for timeline recording."""
+    from algs.ppo import PPOConfig
+
+    return PPOConfig(rollout_steps=args.rollout_steps, num_mini_batch=1)
 
 
 def record_sim_trace(
@@ -155,41 +120,53 @@ def record_sim_trace(
     num_ticks: int = 60,
     seed: int = 0,
 ) -> dict[str, np.ndarray]:
-    """Record per-tick obs_ready and every timer's active/discarded traces from agent.schedule on GPU."""
+    """Record per-tick new_observation and every timer's active/discarded traces from agent.schedule on GPU."""
     reset_key, agent_key, step_key = jax.random.split(jax.random.key(seed), 3)
     initial_observation, initial_environment_state = async_env.reset(reset_key, env_params)
-    initial_env_observation = EnvObservation(
-        initial_observation, jnp.float32(0.0), jnp.bool_(False), jnp.bool_(False), jnp.bool_(True)
-    )
+    initial_info = {"new_observation": jnp.bool_(True), "truncated": jnp.bool_(False)}
     timer_names = tuple(initial_agent.timers.keys())
 
     def _step_tick(carry, tick_index):
-        agent, environment_state, environment_observation, rng = carry
-        step_fn = agent.schedule if hasattr(agent, "schedule") else agent.sim
-        agent, action, step_ticks, _, _, rng = step_fn(environment_observation, rng)
+        agent, environment_state, obs, rew, done_flag, cur_info, rng = carry
+        agent, action, _, rng = agent.step(obs, rew, done_flag, cur_info, rng)
         next_observation, environment_state, reward, done, info = async_env.step(
             jax.random.fold_in(step_key, tick_index),
             environment_state,
             action,
             env_params,
-            dt=step_ticks,
         )
-        next_env_observation = EnvObservation(
-            next_observation, jnp.float32(reward), jnp.bool_(done), jnp.bool_(False), jnp.bool_(info["obs_ready"])
-        )
+        next_info = {"new_observation": jnp.bool_(info["new_observation"]), "truncated": jnp.bool_(False)}
         active_flags = tuple(agent.timers[name].active for name in timer_names)
         discarded_flags = tuple(agent.timers[name].discarded for name in timer_names)
-        return (agent, environment_state, next_env_observation, rng), (
-            environment_observation.obs_ready,
+        return (
+            agent,
+            environment_state,
+            jnp.asarray(next_observation, dtype=jnp.float32),
+            jnp.float32(reward),
+            jnp.bool_(done),
+            next_info,
+            rng,
+        ), (
+            cur_info["new_observation"],
             active_flags,
             discarded_flags,
         )
 
-    _, (obs_ready, active_traces, discarded_traces) = jax.jit(
+    _, (new_observation, active_traces, discarded_traces) = jax.jit(
         lambda init_carry: jax.lax.scan(_step_tick, init_carry, jnp.arange(num_ticks))
-    )((initial_agent, initial_environment_state, initial_env_observation, agent_key))
+    )(
+        (
+            initial_agent,
+            initial_environment_state,
+            jnp.asarray(initial_observation, dtype=jnp.float32),
+            jnp.float32(0.0),
+            jnp.bool_(False),
+            initial_info,
+            agent_key,
+        )
+    )
 
-    result: dict[str, np.ndarray] = {"obs_ready": np.asarray(obs_ready, dtype=bool)}
+    result: dict[str, np.ndarray] = {"new_observation": np.asarray(new_observation, dtype=bool)}
     for name, active_arr, discarded_arr in zip(timer_names, active_traces, discarded_traces, strict=True):
         result[f"{name}_active"] = np.asarray(active_arr, dtype=bool)
         result[f"{name}_discarded"] = np.asarray(discarded_arr, dtype=bool)
@@ -201,47 +178,44 @@ def _output_prefix(algorithm: str) -> str:
 
 
 def _record_single_model(
-    agent_class: type[Any],
+    base_class: type[Any],
+    schedule_class: type[Any],
     args: TimelinePlotArgs,
     agent_config: Any,
     update_ticks_override: int | None = None,
 ) -> dict[str, np.ndarray]:
-    """Execute one deterministic JAX rollout of agent_class.schedule on GPU and return per-tick traces."""
+    """Execute one deterministic JAX rollout of base_class on GPU and return per-tick traces."""
     raw_env, env_params = gymnax.make("CartPole-v1")
     async_env = AsyncEnvironment(raw_env, environment_tick_rate=1, agent_tick_rate=args.env_step_rate)
     initial_observation, _ = async_env.reset(jax.random.key(0), env_params)
     update_cost = args.update_ticks if update_ticks_override is None else update_ticks_override
 
-    if args.algorithm == "ppo":
-        workload = {"perceive": args.perceive_ticks, "act": args.act_ticks, "background_plan": update_cost}
-        initial_agent, _ = agent_class.init(
-            agent_config, 2, False, initial_observation.shape, jax.random.key(1), workload_ticks=workload
-        )
-        update_key = "background_plan"
+    if args.algorithm in ("ppo", "qrc"):
+        workload = {"perceive": args.perceive_ticks, "act": args.act_ticks, "learn": update_cost}
     elif args.algorithm == "treeqn":
         workload = {
             "perceive": args.perceive_ticks,
             "decision_time_plan": args.search_ticks,
             "act": args.act_ticks,
-            "background_plan": update_cost,
+            "learn": update_cost,
         }
-        initial_agent, _ = agent_class.init(
-            agent_config, 2, initial_observation.shape, jax.random.key(1), workload_ticks=workload
-        )
-        update_key = "background_plan"
-    elif args.algorithm == "qrc":
-        workload = {"perceive": args.perceive_ticks, "act": args.act_ticks, "learn": update_cost}
-        initial_agent, _ = agent_class.init(
-            agent_config, 2, initial_observation.shape, jax.random.key(1), workload_ticks=workload
-        )
-        update_key = "learn"
     else:
         raise ValueError(f"Unsupported algorithm: {args.algorithm!r}")
+    update_key = "learn"
+
+    initial_agent, _ = base_class.init(
+        agent_config,
+        2,
+        initial_observation.shape,
+        jax.random.key(1),
+        designs=(schedule_class,),
+        workload_ticks=workload,
+    )
 
     raw_trace = record_sim_trace(initial_agent, async_env, env_params, num_ticks=args.num_ticks, seed=0)
     zeros = np.zeros(args.num_ticks, dtype=bool)
     return {
-        "obs_ready": raw_trace["obs_ready"],
+        "new_observation": raw_trace["new_observation"],
         "ran_perceive": raw_trace["perceive_active"],
         "ran_search": raw_trace.get("decision_time_plan_active", zeros),
         "ran_act": raw_trace["act_active"],
@@ -250,39 +224,44 @@ def _record_single_model(
     }
 
 
-def _algorithm_models(args: TimelinePlotArgs) -> tuple[Any, dict[str, tuple[type[Any], int | None]]]:
+def _algorithm_models(args: TimelinePlotArgs) -> tuple[Any, dict[str, tuple[type[Any], type[Any], int | None]]]:
     """Return (agent_config, ordered scenario model map) for args.algorithm."""
+    from algs.agent_designs import (
+        MultiThreadedPerceiveAndUpdate,
+        SingleThreaded,
+        SingleThreadedNonBlocking,
+        SingleThreadedNonBlockingDrop,
+        SingleThreadedRescheduled,
+        SingleThreadedStaleObs,
+    )
+
     if args.algorithm == "ppo":
-        return _load_ppo_config(args), {
-            "blocking": (AsyncPPO, None),
-            "blocking_stale": (SingleThreadedStaleObsPPO, None),
-            "blocking_stale_overshoot": (SingleThreadedStaleObsPPO, args.update_ticks + 1),
-            "non_blocking_drop": (SingleThreadedNonBlockingDropPPO, None),
-            "multi_threaded": (MultiThreadedPPO, None),
-            "non_blocking": (SingleThreadedNonBlockingPPO, None),
-            "rescheduled": (SingleThreadedRescheduledPPO, None),
-        }
-    if args.algorithm == "treeqn":
-        return TreeQNConfig(nsteps=args.rollout_steps, tree_depth=2, embedding_dim=64), {
-            "blocking": (AsyncTreeQN, None),
-            "blocking_stale": (SingleThreadedStaleObsTreeQN, None),
-            "blocking_stale_overshoot": (SingleThreadedStaleObsTreeQN, args.update_ticks + 1),
-            "non_blocking_drop": (SingleThreadedNonBlockingDropTreeQN, None),
-            "multi_threaded": (MultiThreadedTreeQN, None),
-            "non_blocking": (SingleThreadedNonBlockingTreeQN, None),
-            "rescheduled": (SingleThreadedRescheduledTreeQN, None),
-        }
-    if args.algorithm == "qrc":
-        return QRCConfig(hidden_dim=64), {
-            "blocking": (AsyncQRC, None),
-            "blocking_stale": (SingleThreadedStaleObsQRC, None),
-            "blocking_stale_overshoot": (SingleThreadedStaleObsQRC, args.update_ticks + 1),
-            "non_blocking_drop": (SingleThreadedNonBlockingDropQRC, None),
-            "multi_threaded": (MultiThreadedQRC, None),
-            "non_blocking": (SingleThreadedNonBlockingQRC, None),
-            "rescheduled": (SingleThreadedRescheduledQRC, None),
-        }
-    raise ValueError(f"Unsupported algorithm: {args.algorithm!r}")
+        from algs.ppo import PPOBase
+
+        config: Any = _load_ppo_config(args)
+        base_cls: type[Any] = PPOBase
+    elif args.algorithm == "treeqn":
+        from algs.treeqn import TreeQNBase, TreeQNConfig
+
+        config = TreeQNConfig(nsteps=args.rollout_steps, tree_depth=2, embedding_dim=64)
+        base_cls = TreeQNBase
+    elif args.algorithm == "qrc":
+        from algs.qrc import QRCBase, QRCConfig
+
+        config = QRCConfig(hidden_dim=64)
+        base_cls = QRCBase
+    else:
+        raise ValueError(f"Unsupported algorithm: {args.algorithm!r}")
+
+    return config, {
+        "blocking": (base_cls, SingleThreaded, None),
+        "blocking_stale": (base_cls, SingleThreadedStaleObs, None),
+        "blocking_stale_overshoot": (base_cls, SingleThreadedStaleObs, args.update_ticks + 1),
+        "non_blocking_drop": (base_cls, SingleThreadedNonBlockingDrop, None),
+        "multi_threaded": (base_cls, MultiThreadedPerceiveAndUpdate, None),
+        "non_blocking": (base_cls, SingleThreadedNonBlocking, None),
+        "rescheduled": (base_cls, SingleThreadedRescheduled, None),
+    }
 
 
 def record_traces(args: TimelinePlotArgs) -> Path:
@@ -307,8 +286,10 @@ def record_traces(args: TimelinePlotArgs) -> Path:
         "num_ticks": np.int32(args.num_ticks),
         "display_start_tick": np.int32(args.display_start_tick),
     }
-    for model_name, (agent_class, update_override) in models.items():
-        trace = _record_single_model(agent_class, args, agent_config, update_ticks_override=update_override)
+    for model_name, (base_class, schedule_class, update_override) in models.items():
+        trace = _record_single_model(
+            base_class, schedule_class, args, agent_config, update_ticks_override=update_override
+        )
         for field_name, values in trace.items():
             payload[f"{model_name}_{field_name}"] = values
 
@@ -494,13 +475,38 @@ def _draw_lanes(
     box_height, axis_y = geometry["box_height"], geometry["axis_y"]
     env_y, policy_y, learner_y = geometry["env_y"], geometry["policy_y"], geometry["learner_y"]
 
-    axes.text(lane_left, geometry["title_y"], rf"\textbf{{{panel.title}}}", ha="left", va="center", fontsize=8.8, color=palette.ink)
+    if panel.title:
+        axes.text(
+            lane_left,
+            geometry["title_y"],
+            rf"\textbf{{{panel.title}}}",
+            ha="left",
+            va="center",
+            fontsize=8.8,
+            color=palette.ink,
+        )
     axes.text(lane_left - 0.08, axis_y, "Time", ha="right", va="center", fontsize=8.0, color=palette.ink)
     axes.text(lane_left - 0.08, env_y + box_height / 2, r"\textbf{Env}", ha="right", va="center", fontsize=8.2, color=palette.ink)
 
     if panel.multi_lane:
-        axes.text(lane_left - 0.08, policy_y + box_height / 2, r"\textbf{Policy}", ha="right", va="center", fontsize=8.2, color=palette.ink)
-        axes.text(lane_left - 0.08, learner_y + box_height / 2, r"\textbf{Learner}", ha="right", va="center", fontsize=8.2, color=palette.ink)
+        axes.text(
+            lane_left - 0.08,
+            policy_y + box_height / 2,
+            rf"\textbf{{{panel.policy_label}}}",
+            ha="right",
+            va="center",
+            fontsize=8.2,
+            color=palette.ink,
+        )
+        axes.text(
+            lane_left - 0.08,
+            learner_y + box_height / 2,
+            rf"\textbf{{{panel.learner_label}}}",
+            ha="right",
+            va="center",
+            fontsize=8.2,
+            color=palette.ink,
+        )
         lane_ys: tuple[float, ...] = (env_y, policy_y, learner_y)
     else:
         axes.text(lane_left - 0.08, policy_y + box_height / 2, r"\textbf{Agent}", ha="right", va="center", fontsize=8.2, color=palette.ink)
@@ -689,72 +695,139 @@ def _draw_update_annotations(
                 )
 
 
-def _draw_action_arrow(
+def _configure_matplotlib(palette: _TimelinePalette) -> None:
+    """Apply shared LaTeX serif styling for timeline figures."""
+    plt.rcParams.update({
+        "text.usetex": True,
+        "text.latex.preamble": r"\usepackage{mathptmx}",
+        "font.family": "serif",
+        "font.size": 8.4,
+        "text.color": palette.ink,
+        "pdf.fonttype": 42,
+        "savefig.dpi": 300,
+    })
+
+
+def _infer_annotation_mode(
+    update_runs: list[tuple[int, int]],
+    discarded: np.ndarray,
+    overlaps: bool,
+    update_ticks: int | None,
+    annotation_mode: str | None = None,
+) -> str:
+    """Infer update annotation grammar from recorded runs and discard flags."""
+    if annotation_mode is not None:
+        return annotation_mode
+    if np.any(discarded):
+        return "rescheduled" if len(update_runs) >= 2 else "discarded"
+    if (
+        len(update_runs) >= 2
+        and not overlaps
+        and update_ticks is not None
+        and any((end - start) < update_ticks for start, end in update_runs)
+    ):
+        return "resumed"
+    return "none"
+
+
+def _draw_transfer_arrow(
     axes: plt.Axes,
-    end: int,
-    action_index: int,
-    boundary_ticks: np.ndarray,
-    step_duration: int,
-    tick_to_x: Any,
-    policy_y: float,
-    env_y: float,
+    emit_tick: float,
+    source_y: float,
+    target_y: float,
+    target_intervals: list[tuple[int, int]],
     box_height: float,
-    palette: _TimelinePalette,
+    tick_to_x: Any,
+    *,
+    color: str,
+    label: str = "",
+    alignment: str = "right",
+    offset_x: float = -0.035,
+    missed_color: str | None = None,
+    defer_to_tick: float | None = None,
 ) -> None:
-    """Draw a zero-delay vertical action arrow plus dotted horizontal wait arrow into the next Step."""
-    next_boundaries = boundary_ticks[boundary_ticks - step_duration >= end]
-    missed_step = boundary_ticks[(boundary_ticks - step_duration < end) & (boundary_ticks >= end)]
-    end_x = tick_to_x(float(end))
+    """Draw one inter-row transfer arrow: optional source hold, vertical drop, and target wait into next interval."""
+    going_down = source_y > target_y
+    source_edge_y = source_y if going_down else source_y + box_height
+    target_edge_y = target_y + box_height + 0.015 if going_down else target_y - 0.015
+    target_wait_y = (
+        target_y + HORIZONTAL_WAIT_OFFSET_RATIO * box_height
+        if going_down
+        else target_y + (1.0 - HORIZONTAL_WAIT_OFFSET_RATIO) * box_height
+    )
+    source_wait_y = (
+        source_y + (1.0 - HORIZONTAL_WAIT_OFFSET_RATIO) * box_height
+        if going_down
+        else source_y + HORIZONTAL_WAIT_OFFSET_RATIO * box_height
+    )
 
-    if len(missed_step) > 0:
-        # Action finishes after Step already began: dashed muted arrow straight down onto Step.
+    drop_tick = emit_tick
+    drop_start_y = source_edge_y
+    if defer_to_tick is not None and defer_to_tick > emit_tick:
+        # Source holds result until target finishes in-flight processing, then drops vertically.
+        axes.plot(
+            [tick_to_x(emit_tick), tick_to_x(defer_to_tick)],
+            [source_wait_y, source_wait_y],
+            color=color,
+            linewidth=0.85,
+            linestyle=(0, (1.8, 1.6)),
+            zorder=8,
+        )
+        drop_tick = defer_to_tick
+        drop_start_y = source_wait_y
+
+    drop_x = tick_to_x(drop_tick)
+    in_flight = [interval for interval in target_intervals if interval[0] < drop_tick < interval[1]]
+    if in_flight:
         _draw_arrow(
             axes,
-            (end_x, policy_y),
-            (end_x, env_y + box_height + 0.015),
-            label=f"$A_{{{action_index}}}$",
-            color=palette.muted,
+            (drop_x, drop_start_y),
+            (drop_x, target_edge_y),
+            label=label,
+            color=color if missed_color is None else missed_color,
             dashed=True,
-            alignment="right",
-            offset_x=-0.035,
+            alignment=alignment,
+            offset_x=offset_x,
         )
         return
 
-    if len(next_boundaries) == 0:
+    next_intervals = [interval for interval in target_intervals if interval[0] >= drop_tick]
+    if not next_intervals:
+        if defer_to_tick is not None:
+            _draw_arrow(axes, (drop_x, drop_start_y), (drop_x, target_edge_y), label=label, color=color)
         return
 
-    step_start_tick = float(next_boundaries[0] - step_duration)
-    target_x = tick_to_x(step_start_tick)
-    if step_start_tick <= end:
-        # Action arrives right as Step begins: single vertical solid arrow to top of Step.
+    next_start = float(next_intervals[0][0])
+    if next_start <= drop_tick:
+        # Lands right as target interval begins: single vertical solid arrow to box edge.
         _draw_arrow(
             axes,
-            (end_x, policy_y),
-            (end_x, env_y + box_height + 0.015),
-            label=f"$A_{{{action_index}}}$",
-            color=palette.ink,
-            alignment="right",
-            offset_x=-0.035,
+            (drop_x, drop_start_y),
+            (drop_x, target_edge_y),
+            label=label,
+            color=color,
+            alignment=alignment,
+            offset_x=offset_x,
         )
         return
 
-    # Zero communication delay: solid vertical arrow straight down, then dotted horizontal arrow at upper quarter of Step.
-    horiz_y = env_y + HORIZONTAL_WAIT_OFFSET_RATIO * box_height
+    # Lands during idle space: vertical drop to target wait line, then dotted horizontal arrow into next interval.
+    drop_tip_y = target_wait_y + 0.008 if going_down else target_wait_y - 0.008
     _draw_arrow(
         axes,
-        (end_x, policy_y),
-        (end_x, horiz_y + 0.008),
-        label=f"$A_{{{action_index}}}$",
-        color=palette.ink,
-        alignment="right",
-        offset_x=-0.035,
+        (drop_x, drop_start_y),
+        (drop_x, drop_tip_y),
+        label=label,
+        color=color,
+        alignment=alignment,
+        offset_x=offset_x,
     )
     axes.add_patch(
         FancyArrowPatch(
-            (end_x + 0.010, horiz_y),
-            (target_x + 0.008, horiz_y),
+            (drop_x + 0.010, target_wait_y),
+            (tick_to_x(next_start) + 0.008, target_wait_y),
             arrowstyle="-|>,head_length=2.8,head_width=1.6",
-            color=palette.ink,
+            color=color,
             linewidth=0.85,
             linestyle=(0, (1.8, 1.6)),
             shrinkA=0,
@@ -772,11 +845,16 @@ def _draw_theta_overlay(
     policy_y: float,
     learner_y: float,
     box_height: float,
+    policy_intervals: list[tuple[int, int]],
     palette: _TimelinePalette,
 ) -> None:
-    """Draw optional hidden parameter version theta labels on Perceive/Act and weight-update transfer arrows."""
-    num_ticks = len(panel.obs_ready)
-    for mask, theta_trace in ((panel.ran_perceive, panel.perceive_theta), (panel.ran_act, panel.act_theta)):
+    """Draw parameter version theta labels on Policy boxes and weight-transfer arrows from Learner."""
+    num_ticks = len(panel.new_observation)
+    for mask, theta_trace in (
+        (panel.ran_perceive, panel.perceive_theta),
+        (panel.ran_search, panel.search_theta),
+        (panel.ran_act, panel.act_theta),
+    ):
         if theta_trace is None:
             continue
         for start, end in _runs_from_mask(mask):
@@ -799,120 +877,97 @@ def _draw_theta_overlay(
                 zorder=8,
             )
 
-    # Mirror the Env horizontal offset onto the lower quarter of the Learner box so arrows drop cleanly toward Policy.
-    wait_y = learner_y + (1.0 - HORIZONTAL_WAIT_OFFSET_RATIO) * box_height
     update_runs = [
         (start, min(end, num_ticks - 1))
         for start, end in _runs_from_mask(panel.ran_update)
         if end > display_start_tick and start < num_ticks - 1
     ]
     label_y = learner_y + box_height + LABEL_ABOVE_BOX_OFFSET
-    for idx, (done_t, swap_t) in enumerate(zip(panel.update_done_ticks, panel.weight_swap_ticks, strict=False)):
+    for idx, (done_t, apply_t) in enumerate(zip(panel.update_done_ticks, panel.weight_swap_ticks, strict=False)):
         old_ver, new_ver = idx, idx + 1
-        x_done_end = tick_to_x(float(done_t + 1))
-        if idx < len(update_runs):
-            upd_start, upd_end = update_runs[idx]
-            label_x = 0.5 * (tick_to_x(float(upd_start)) + tick_to_x(float(upd_end)))
-        else:
-            label_x = tick_to_x(float(done_t))
-
-        if swap_t == done_t:
-            x_swap = tick_to_x(float(swap_t))
-            _draw_arrow(
-                axes,
-                (x_swap, learner_y - 0.01),
-                (x_swap, policy_y + box_height + 0.015),
-                color=palette.green,
-            )
-            axes.text(
-                label_x,
-                label_y,
-                rf"Update $\theta_{{{old_ver}}} \to \theta_{{{new_ver}}}$ applied on tick {swap_t}",
-                ha="center",
-                va="bottom",
-                fontsize=7.2,
-                color=palette.green,
-                zorder=9,
-            )
-        else:
-            x_swap_edge = tick_to_x(float(swap_t + 1))
-            axes.plot(
-                [x_done_end, x_swap_edge],
-                [wait_y, wait_y],
-                color=palette.rust,
-                linewidth=0.85,
-                linestyle=(0, (1.8, 1.6)),
-                zorder=8,
-            )
-            _draw_arrow(
-                axes,
-                (x_swap_edge, wait_y),
-                (x_swap_edge, policy_y + box_height + 0.015),
-                color=palette.rust,
-            )
-            axes.text(
-                label_x,
-                label_y,
-                rf"Update $\theta_{{{old_ver}}} \to \theta_{{{new_ver}}}$ applied on tick {swap_t + 1}",
-                ha="center",
-                va="bottom",
-                fontsize=7.2,
-                color=palette.rust,
-                zorder=9,
-            )
+        deferred = apply_t > done_t
+        color = palette.rust if deferred else palette.green
+        label_x = (
+            0.5 * (tick_to_x(float(update_runs[idx][0])) + tick_to_x(float(update_runs[idx][1])))
+            if idx < len(update_runs)
+            else tick_to_x(float(done_t))
+        )
+        _draw_transfer_arrow(
+            axes,
+            float(done_t),
+            learner_y,
+            policy_y,
+            policy_intervals,
+            box_height,
+            tick_to_x,
+            color=color,
+            defer_to_tick=float(apply_t),
+        )
+        axes.text(
+            label_x,
+            label_y,
+            rf"Update $\theta_{{{old_ver}}} \to \theta_{{{new_ver}}}$ applied on tick {apply_t}",
+            ha="center",
+            va="bottom",
+            fontsize=7.2,
+            color=color,
+            zorder=9,
+        )
 
 
-def _draw_panel(
+def _draw_interval_boxes(
+    axes: plt.Axes,
+    spans: list[tuple[int, int]] | tuple[tuple[int, int], ...],
+    y: float,
+    box_height: float,
+    label: str,
+    edge: str,
+    fill: str,
+    display_start_tick: int,
+    num_ticks: int,
+    tick_to_x: Any,
+) -> list[tuple[int, int, int]]:
+    """Draw visible boxes for spans and return [(index, start, clipped_end)] for downstream arrows."""
+    drawn: list[tuple[int, int, int]] = []
+    for index, (start, end) in enumerate(spans):
+        if end <= display_start_tick or start >= num_ticks - 1:
+            continue
+        clipped_end = min(end, num_ticks - 1)
+        _draw_box(
+            axes,
+            tick_to_x(start) + 0.008,
+            y,
+            tick_to_x(clipped_end) - tick_to_x(start) - 0.016,
+            box_height,
+            label,
+            edge,
+            fill,
+        )
+        drawn.append((index, start, clipped_end))
+    return drawn
+
+
+def _draw_env_steps(
     axes: plt.Axes,
     panel: _PanelData,
-    env_step_rate: int,
+    visible_boundary_indices: list[tuple[int, int]],
+    update_starts: set[int],
+    agent_step_starts: set[int],
     step_duration: int,
-    update_ticks: int,
-    display_start_tick: int,
-    width_inches: float,
+    tick_to_x: Any,
+    env_y: float,
+    policy_y: float,
+    box_height: float,
     palette: _TimelinePalette,
 ) -> None:
-    """Render one timeline panel directly from recorded per-tick boolean traces."""
-    min_tick = float(display_start_tick - step_duration)
-    max_tick = float(len(panel.obs_ready) - 1) + 0.5
-    lane_left, lane_right = 0.72, width_inches - 0.08
-
-    def tick_to_x(tick_value: float) -> float:
-        return lane_left + (tick_value - min_tick) / (max_tick - min_tick) * (lane_right - lane_left)
-
-    geometry = _panel_geometry(panel.multi_lane, panel.annotation_mode, panel.show_bottom_label, panel.show_theta)
-    axes.set_xlim(0.0, width_inches)
-    axes.set_ylim(0.0, geometry["top_limit"])
-    axes.set_aspect("equal")
-    axes.axis("off")
-
-    all_boundaries = np.flatnonzero(panel.obs_ready)
-    visible_boundary_indices = [
-        (obs_idx, int(boundary))
-        for obs_idx, boundary in enumerate(all_boundaries)
-        if int(boundary) >= display_start_tick
-    ]
-    boundary_ticks = np.asarray([boundary for _, boundary in visible_boundary_indices], dtype=int)
-    bottom_label = (
-        f"Ticks (Environment step rate is {env_step_rate} and step duration is {step_duration})"
-        if panel.show_bottom_label
-        else None
-    )
-    _draw_lanes(axes, panel, geometry, boundary_ticks, tick_to_x, lane_left, lane_right, bottom_label, palette)
-
-    box_height = geometry["box_height"]
-    env_y, policy_y, learner_y = geometry["env_y"], geometry["policy_y"], geometry["learner_y"]
-    update_runs = [
-        (start, min(end, len(panel.obs_ready) - 1))
-        for start, end in _runs_from_mask(panel.ran_update)
-        if end > display_start_tick and start < len(panel.obs_ready) - 1
-    ]
-    update_starts = {start for start, _ in update_runs}
-    discard_positions = {int(pos) for pos in np.flatnonzero(panel.discarded)}
-
+    """Draw environment Step boxes and vertical observation arrows."""
     for observation_index, boundary in visible_boundary_indices:
         step_left, step_right = tick_to_x(float(boundary - step_duration)), tick_to_x(float(boundary))
-        observed = bool(panel.ran_perceive[boundary]) or (boundary in update_starts)
+        observed = (
+            bool(panel.ran_perceive[boundary])
+            or (boundary in update_starts)
+            or (boundary in agent_step_starts)
+        )
         edge, fill, text_color = (
             (palette.rust, palette.rust_fill, palette.ink)
             if observed
@@ -939,44 +994,99 @@ def _draw_panel(
             dashed=not observed,
         )
 
-    def _draw_stage_runs(mask: np.ndarray, label: str, edge: str, fill: str) -> None:
-        for start, end in _runs_from_mask(mask):
-            if end <= display_start_tick or start >= len(panel.obs_ready) - 1:
-                continue
-            clipped_end = min(end, len(panel.obs_ready) - 1)
-            _draw_box(
+
+def _draw_panel(
+    axes: plt.Axes,
+    panel: _PanelData,
+    env_step_rate: int,
+    step_duration: int,
+    update_ticks: int,
+    display_start_tick: int,
+    width_inches: float,
+    palette: _TimelinePalette,
+) -> None:
+    """Render one timeline panel directly from recorded per-tick boolean traces."""
+    min_tick = float(display_start_tick - step_duration)
+    max_tick = float(len(panel.new_observation) - 1) + 0.5
+    row_labels = (panel.policy_label, panel.learner_label) if panel.multi_lane else ("Agent",)
+    longest_label = max(len(lbl) for lbl in (*row_labels, "Time", "Env"))
+    lane_left = max(0.72, 0.088 * longest_label + 0.14)
+    lane_right = width_inches - 0.08
+
+    def tick_to_x(tick_value: float) -> float:
+        return lane_left + (tick_value - min_tick) / (max_tick - min_tick) * (lane_right - lane_left)
+
+    geometry = _panel_geometry(panel.multi_lane, panel.annotation_mode, panel.show_bottom_label, panel.show_theta)
+    top_limit = geometry["top_limit"] if panel.title else geometry["title_y"] - 0.04
+    axes.set_xlim(0.0, width_inches)
+    axes.set_ylim(0.0, top_limit)
+    axes.set_aspect("equal")
+    axes.axis("off")
+
+    all_boundaries = np.flatnonzero(panel.new_observation)
+    visible_boundary_indices = [
+        (obs_idx, int(boundary))
+        for obs_idx, boundary in enumerate(all_boundaries)
+        if int(boundary) >= display_start_tick
+    ]
+    boundary_ticks = np.asarray([boundary for _, boundary in visible_boundary_indices], dtype=int)
+    env_step_intervals = [(int(b - step_duration), int(b)) for b in boundary_ticks]
+    bottom_label = (
+        f"Ticks (Environment step rate is {env_step_rate} and step duration is {step_duration})"
+        if panel.show_bottom_label
+        else None
+    )
+    _draw_lanes(axes, panel, geometry, boundary_ticks, tick_to_x, lane_left, lane_right, bottom_label, palette)
+
+    box_height = geometry["box_height"]
+    env_y, policy_y, learner_y = geometry["env_y"], geometry["policy_y"], geometry["learner_y"]
+    num_ticks = len(panel.new_observation)
+    update_runs = [
+        (start, min(end, num_ticks - 1))
+        for start, end in _runs_from_mask(panel.ran_update)
+        if end > display_start_tick and start < num_ticks - 1
+    ]
+    _draw_env_steps(
+        axes,
+        panel,
+        visible_boundary_indices,
+        {start for start, _ in update_runs},
+        {start for start, _ in panel.agent_step_spans},
+        step_duration,
+        tick_to_x,
+        env_y,
+        policy_y,
+        box_height,
+        palette,
+    )
+
+    for mask, label, edge, fill in (
+        (panel.ran_perceive, "Perceive", palette.navy, palette.navy_fill),
+        (panel.ran_search, "Search", palette.purple, palette.purple_fill),
+    ):
+        _draw_interval_boxes(
+            axes, _runs_from_mask(mask), policy_y, box_height, label, edge, fill, display_start_tick, num_ticks, tick_to_x
+        )
+
+    for spans, label in ((panel.agent_step_spans, panel.agent_step_label), (_runs_from_mask(panel.ran_act), "Act")):
+        drawn = _draw_interval_boxes(
+            axes, spans, policy_y, box_height, label, palette.navy, palette.navy_fill, display_start_tick, num_ticks, tick_to_x
+        )
+        for action_index, _, end in drawn:
+            _draw_transfer_arrow(
                 axes,
-                tick_to_x(start) + 0.008,
+                float(end),
                 policy_y,
-                tick_to_x(clipped_end) - tick_to_x(start) - 0.016,
+                env_y,
+                env_step_intervals,
                 box_height,
-                label,
-                edge,
-                fill,
+                tick_to_x,
+                color=palette.ink,
+                label=f"$A_{{{action_index}}}$",
+                missed_color=palette.muted,
             )
 
-    _draw_stage_runs(panel.ran_perceive, "Perceive", palette.navy, palette.navy_fill)
-    _draw_stage_runs(panel.ran_search, "Search", palette.purple, palette.purple_fill)
-
-    all_act_runs = _runs_from_mask(panel.ran_act)
-    for action_index, (start, end) in enumerate(all_act_runs):
-        if end <= display_start_tick or start >= len(panel.obs_ready) - 1:
-            continue
-        clipped_end = min(end, len(panel.obs_ready) - 1)
-        _draw_box(
-            axes,
-            tick_to_x(start) + 0.008,
-            policy_y,
-            tick_to_x(clipped_end) - tick_to_x(start) - 0.016,
-            box_height,
-            "Act",
-            palette.navy,
-            palette.navy_fill,
-        )
-        _draw_action_arrow(
-            axes, end, action_index, boundary_ticks, step_duration, tick_to_x, policy_y, env_y, box_height, palette
-        )
-
+    discard_positions = {int(pos) for pos in np.flatnonzero(panel.discarded)}
     for start, end in update_runs:
         is_aborted = end in discard_positions
         edge, fill, text_color = (
@@ -1008,7 +1118,11 @@ def _draw_panel(
         original_label=panel.original_update_label,
     )
     if panel.show_theta:
-        _draw_theta_overlay(axes, panel, display_start_tick, tick_to_x, policy_y, learner_y, box_height, palette)
+        policy_active = panel.ran_perceive | panel.ran_search | panel.ran_act
+        policy_intervals = _runs_from_mask(policy_active)
+        _draw_theta_overlay(
+            axes, panel, display_start_tick, tick_to_x, policy_y, learner_y, box_height, policy_intervals, palette
+        )
 
 
 def render_timelines_from_disk(args: TimelinePlotArgs, trace_path: Path) -> tuple[Path, Path]:
@@ -1022,15 +1136,7 @@ def render_timelines_from_disk(args: TimelinePlotArgs, trace_path: Path) -> tupl
         Tuple of (pdf_path, svg_path) saved under args.output_dir.
     """
     palette = _TimelinePalette()
-    plt.rcParams.update({
-        "text.usetex": True,
-        "text.latex.preamble": r"\usepackage{mathptmx}",
-        "font.family": "serif",
-        "font.size": 8.4,
-        "text.color": palette.ink,
-        "pdf.fonttype": 42,
-        "savefig.dpi": 300,
-    })
+    _configure_matplotlib(palette)
 
     with np.load(trace_path) as data:
         env_step_rate = int(data["env_step_rate"])
@@ -1061,10 +1167,15 @@ def render_timelines_from_disk(args: TimelinePlotArgs, trace_path: Path) -> tupl
             ran_update = np.array(data[f"{model_name}_ran_update"])
             # Place updates on a second row automatically whenever active ticks overlap inference.
             overlaps = bool(np.any((ran_perceive | ran_search | ran_act) & ran_update))
+            new_obs_key = (
+                f"{model_name}_new_observation"
+                if f"{model_name}_new_observation" in data
+                else f"{model_name}_obs_ready"
+            )
             panels.append(
                 _PanelData(
                     title=title,
-                    obs_ready=np.array(data[f"{model_name}_obs_ready"]),
+                    new_observation=np.array(data[new_obs_key]),
                     ran_perceive=ran_perceive,
                     ran_search=ran_search,
                     ran_act=ran_act,
@@ -1140,15 +1251,7 @@ def plot_sim_timeline(
         Path to the written output_path.
     """
     palette = _TimelinePalette()
-    plt.rcParams.update({
-        "text.usetex": True,
-        "text.latex.preamble": r"\usepackage{mathptmx}",
-        "font.family": "serif",
-        "font.size": 8.4,
-        "text.color": palette.ink,
-        "pdf.fonttype": 42,
-        "savefig.dpi": 300,
-    })
+    _configure_matplotlib(palette)
     trace = record_sim_trace(agent, async_env, env_params, num_ticks=num_ticks, seed=seed)
     zeros = np.zeros(num_ticks, dtype=bool)
     ran_perceive = trace.get("perceive_active", zeros)
@@ -1159,17 +1262,16 @@ def plot_sim_timeline(
     discarded = trace.get(f"{update_key}_discarded", zeros)
     overlaps = bool(np.any((ran_perceive | ran_search | ran_act) & ran_update))
 
-    update_runs = _runs_from_mask(ran_update)
-    if np.any(discarded):
-        annotation_mode = "rescheduled" if len(update_runs) >= 2 else "discarded"
-    elif len(update_runs) >= 2 and not overlaps:
-        annotation_mode = "resumed"
-    else:
-        annotation_mode = "none"
+    update_ticks = (
+        int(agent.timers[update_key].default_ticks)
+        if update_key in agent.timers
+        else int(ran_update.sum())
+    )
+    annotation_mode = _infer_annotation_mode(_runs_from_mask(ran_update), discarded, overlaps, update_ticks)
 
     panel = _PanelData(
         title=title,
-        obs_ready=trace["obs_ready"],
+        new_observation=trace["new_observation"],
         ran_perceive=ran_perceive,
         ran_search=ran_search,
         ran_act=ran_act,
@@ -1181,11 +1283,6 @@ def plot_sim_timeline(
         update_label="Learn" if update_key == "learn" else "Update",
         original_update_label="Original Learn" if update_key == "learn" else "Original Update",
     )
-    update_ticks = (
-        int(agent.timers[update_key].default_ticks)
-        if update_key in agent.timers
-        else int(ran_update.sum())
-    )
     height = _panel_geometry(overlaps, annotation_mode, True)["top_limit"]
     figure, axes = plt.subplots(1, 1, figsize=(width_inches, height))
     figure.subplots_adjust(left=0.0, right=1.0, top=1.0, bottom=0.0)
@@ -1194,6 +1291,213 @@ def plot_sim_timeline(
     figure.savefig(output_path, bbox_inches="tight", pad_inches=0.04)
     plt.close(figure)
     return output_path
+
+
+def _process_active_at(spec: Any, offset: int) -> bool:
+    """Return whether a process entry (bool, (start, end), or range) is active at offset."""
+    if isinstance(spec, range):
+        return offset in spec
+    if isinstance(spec, (tuple, list)) and len(spec) == 2:
+        return int(spec[0]) <= offset < int(spec[1])
+    return bool(spec)
+
+
+class Timeline:
+    """Callable per-tick timeline recorder and vector figure plotter for AsyncEnvironment loops."""
+
+    def __init__(
+        self,
+        title: str = "",
+        env_step_rate: int | None = None,
+        step_duration: int = 1,
+        show_theta: bool = False,
+        policy_label: str = "Policy",
+        learner_label: str = "Learner",
+        update_label: str | None = None,
+        agent_step_label: str = "Agent Step",
+    ) -> None:
+        """Initialize an empty timeline recorder."""
+        self.title = title
+        self.env_step_rate = env_step_rate
+        self.step_duration = step_duration
+        self.show_theta = show_theta
+        self.policy_label = policy_label
+        self.learner_label = learner_label
+        self.update_label = update_label
+        self._inferred_update_label = "Update"
+        self.agent_step_label = agent_step_label
+
+        self._new_observation: list[bool] = [True]
+        self._perceive: list[bool] = []
+        self._search: list[bool] = []
+        self._act: list[bool] = []
+        self._update: list[bool] = []
+        self._discarded: list[bool] = []
+        self._perceive_theta: list[int] = []
+        self._search_theta: list[int] = []
+        self._act_theta: list[int] = []
+        self._agent_step_spans: list[tuple[int, int]] = []
+        self._update_done_ticks: list[int] = []
+        self._weight_swap_ticks: list[int] = []
+        self._tick: int = 0
+
+    def record_weight_update(self, done_tick: int, swap_tick: int) -> None:
+        """Record a completed background update and the tick its weights are applied."""
+        self._update_done_ticks.append(int(done_tick))
+        self._weight_swap_ticks.append(int(swap_tick))
+
+    def __call__(
+        self,
+        processes: dict[str, Any],
+        *,
+        dt: int | Any = 1,
+        info: dict[str, Any] | None = None,
+        discarded: bool | dict[str, Any] = False,
+        theta: dict[str, int] | None = None,
+    ) -> None:
+        """Record active process booleans or relative (start, end) ranges over dt ticks."""
+        span = max(1, int(dt))
+        start_tick = self._tick
+        end_tick = start_tick + span
+
+        perceive_spec = processes.get("perceive", processes.get("perception", False))
+        search_spec = processes.get("search", processes.get("decision_time_plan", processes.get("planning", False)))
+        act_spec = processes.get("act", processes.get("acting", False))
+        if "learn" in processes and "update" not in processes and "background_plan" not in processes:
+            self._inferred_update_label = "Learn"
+        update_spec = processes.get("update", processes.get("background_plan", processes.get("learn", False)))
+        agent_step_spec = processes.get("agent_step", False)
+        discard_on = (
+            any(bool(flag) for flag in discarded.values()) if isinstance(discarded, dict) else bool(discarded)
+        )
+
+        if isinstance(agent_step_spec, (tuple, list)) and len(agent_step_spec) == 2:
+            self._agent_step_spans.append((start_tick + int(agent_step_spec[0]), start_tick + int(agent_step_spec[1])))
+        elif isinstance(agent_step_spec, range) and len(agent_step_spec) > 0:
+            self._agent_step_spans.append((start_tick + agent_step_spec.start, start_tick + agent_step_spec.stop))
+        elif bool(agent_step_spec):
+            self._agent_step_spans.append((start_tick, end_tick))
+
+        p_theta = int(theta["perceive"]) if (theta and "perceive" in theta) else -1
+        s_theta = int(theta["search"]) if (theta and "search" in theta) else -1
+        a_theta = int(theta["act"]) if (theta and "act" in theta) else -1
+
+        for offset in range(span):
+            perceive_on = _process_active_at(perceive_spec, offset)
+            search_on = _process_active_at(search_spec, offset)
+            act_on = _process_active_at(act_spec, offset)
+            update_on = _process_active_at(update_spec, offset)
+            self._perceive.append(perceive_on)
+            self._search.append(search_on)
+            self._act.append(act_on)
+            self._update.append(update_on)
+            self._discarded.append(discard_on and (offset == span - 1))
+            self._perceive_theta.append(p_theta if perceive_on else -1)
+            self._search_theta.append(s_theta if search_on else -1)
+            self._act_theta.append(a_theta if act_on else -1)
+            is_boundary = (
+                bool(info.get("new_observation", False)) if (info is not None and offset == span - 1) else False
+            )
+            self._new_observation.append(is_boundary)
+
+        self._tick = end_tick
+
+    def plot(
+        self,
+        output_path: str | Path,
+        *,
+        title: str | None = None,
+        step_duration: int | None = None,
+        display_start_tick: int = 0,
+        width_inches: float = 6.5,
+        show_bottom_label: bool = True,
+        show_theta: bool | None = None,
+        update_ticks: int | None = None,
+        annotation_mode: str | None = None,
+    ) -> Path:
+        """Render the recorded ticks to output_path (PDF, SVG, or PNG)."""
+        palette = _TimelinePalette()
+        plt.rcParams.update({
+            "text.usetex": True,
+            "text.latex.preamble": r"\usepackage{mathptmx}",
+            "font.family": "serif",
+            "font.size": 8.4,
+            "text.color": palette.ink,
+            "pdf.fonttype": 42,
+            "savefig.dpi": 300,
+        })
+        num_ticks = len(self._new_observation)
+        new_observation = np.asarray(self._new_observation, dtype=bool)
+
+        def _pad(flags: list[bool]) -> np.ndarray:
+            return np.asarray([*flags, False], dtype=bool)
+
+        ran_perceive = _pad(self._perceive)
+        ran_search = _pad(self._search)
+        ran_act = _pad(self._act)
+        ran_update = _pad(self._update)
+        discarded = _pad(self._discarded)
+        ran_agent_step = np.zeros(num_ticks, dtype=bool)
+        for s_t, e_t in self._agent_step_spans:
+            ran_agent_step[s_t : min(e_t, num_ticks)] = True
+
+        overlaps = bool(np.any((ran_perceive | ran_search | ran_act | ran_agent_step) & ran_update))
+        boundaries = np.flatnonzero(new_observation)
+        inferred_rate = (
+            int(self.env_step_rate)
+            if self.env_step_rate is not None
+            else (int(np.min(np.diff(boundaries))) if len(boundaries) >= 2 else max(1, self.step_duration))
+        )
+        eff_step_duration = (
+            min(inferred_rate, self.step_duration) if step_duration is None else min(inferred_rate, step_duration)
+        )
+        eff_show_theta = self.show_theta if show_theta is None else show_theta
+
+        eff_mode = _infer_annotation_mode(_runs_from_mask(ran_update), discarded, overlaps, update_ticks, annotation_mode)
+
+        panel = _PanelData(
+            title=self.title if title is None else title,
+            new_observation=new_observation,
+            ran_perceive=ran_perceive,
+            ran_search=ran_search,
+            ran_act=ran_act,
+            ran_update=ran_update,
+            discarded=discarded,
+            multi_lane=overlaps,
+            annotation_mode=eff_mode,
+            show_bottom_label=show_bottom_label,
+            update_label=self._inferred_update_label if self.update_label is None else self.update_label,
+            show_theta=eff_show_theta,
+            perceive_theta=np.asarray([*self._perceive_theta, -1], dtype=int) if eff_show_theta else None,
+            search_theta=np.asarray([*self._search_theta, -1], dtype=int) if eff_show_theta else None,
+            act_theta=np.asarray([*self._act_theta, -1], dtype=int) if eff_show_theta else None,
+            update_done_ticks=tuple(self._update_done_ticks),
+            weight_swap_ticks=tuple(self._weight_swap_ticks),
+            agent_step_spans=tuple(self._agent_step_spans),
+            agent_step_label=self.agent_step_label,
+            policy_label=self.policy_label,
+            learner_label=self.learner_label,
+        )
+        eff_update_ticks = int(ran_update.sum()) if update_ticks is None else int(update_ticks)
+        geom = _panel_geometry(overlaps, eff_mode, show_bottom_label, eff_show_theta)
+        height = geom["top_limit"] if panel.title else geom["title_y"] - 0.04
+        figure, axes = plt.subplots(1, 1, figsize=(width_inches, height))
+        figure.subplots_adjust(left=0.0, right=1.0, top=1.0, bottom=0.0)
+        _draw_panel(
+            axes,
+            panel,
+            inferred_rate,
+            eff_step_duration,
+            eff_update_ticks,
+            display_start_tick,
+            width_inches,
+            palette,
+        )
+        dest = Path(output_path)
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        figure.savefig(dest, bbox_inches="tight", pad_inches=0.04)
+        plt.close(figure)
+        return dest
 
 
 def main(args: TimelinePlotArgs | None = None) -> None:
@@ -1210,9 +1514,4 @@ def main(args: TimelinePlotArgs | None = None) -> None:
 
 
 if __name__ == "__main__":
-    if os.environ.get("PROFILE"):
-        from src.profiling.profiler_tool import profile_run
-
-        profile_run(main, [sys.modules[__name__]])
-    else:
-        main()
+    main()
