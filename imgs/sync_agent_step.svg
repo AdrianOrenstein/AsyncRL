@@ -1,0 +1,1308 @@
+<?xml version="1.0" encoding="utf-8" standalone="no"?>
+<!DOCTYPE svg PUBLIC "-//W3C//DTD SVG 1.1//EN"
+  "http://www.w3.org/Graphics/SVG/1.1/DTD/svg11.dtd">
+<svg xmlns:xlink="http://www.w3.org/1999/xlink" width="473.76pt" height="117.36pt" viewBox="0 0 473.76 117.36" xmlns="http://www.w3.org/2000/svg" version="1.1">
+ <metadata>
+  <rdf:RDF xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:cc="http://creativecommons.org/ns#" xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
+   <cc:Work>
+    <dc:type rdf:resource="http://purl.org/dc/dcmitype/StillImage"/>
+    <dc:date>2026-12-23T04:08:50.426535</dc:date>
+    <dc:format>image/svg+xml</dc:format>
+    <dc:creator>
+     <cc:Agent>
+      <dc:title>Matplotlib v3.11.1, https://matplotlib.org/</dc:title>
+     </cc:Agent>
+    </dc:creator>
+   </cc:Work>
+  </rdf:RDF>
+ </metadata>
+ <defs>
+  <style type="text/css">*{stroke-linejoin: round; stroke-linecap: butt}</style>
+ </defs>
+ <g id="figure_1">
+  <g id="patch_1">
+   <path d="M 0 117.36 
+L 473.76 117.36 
+L 473.76 0 
+L 0 0 
+z
+" style="fill: #ffffff"/>
+  </g>
+  <g id="axes_1">
+   <g id="line2d_1">
+    <path d="M 129.338182 85.68 
+L 129.338182 22.32 
+" clip-path="url(#p2c1cec1915)" style="fill: none; stroke-dasharray: 1.3,1.3; stroke-dashoffset: 0; stroke: #cfd7df; stroke-width: 0.65"/>
+   </g>
+   <g id="line2d_2">
+    <path d="M 278.574545 85.68 
+L 278.574545 22.32 
+" clip-path="url(#p2c1cec1915)" style="fill: none; stroke-dasharray: 1.3,1.3; stroke-dashoffset: 0; stroke: #cfd7df; stroke-width: 0.65"/>
+   </g>
+   <g id="line2d_3">
+    <path d="M 427.810909 85.68 
+L 427.810909 22.32 
+" clip-path="url(#p2c1cec1915)" style="fill: none; stroke-dasharray: 1.3,1.3; stroke-dashoffset: 0; stroke: #cfd7df; stroke-width: 0.65"/>
+   </g>
+   <g id="line2d_4">
+    <path d="M 54.72 68.76 
+L 465.12 68.76 
+" clip-path="url(#p2c1cec1915)" style="fill: none; stroke-dasharray: 2.4,1.76; stroke-dashoffset: 0; stroke: #7a8793; stroke-width: 0.8"/>
+   </g>
+   <g id="line2d_5">
+    <path d="M 54.72 34.2 
+L 465.12 34.2 
+" clip-path="url(#p2c1cec1915)" style="fill: none; stroke-dasharray: 2.4,1.76; stroke-dashoffset: 0; stroke: #7a8793; stroke-width: 0.8"/>
+   </g>
+   <g id="patch_2">
+    <path d="M 54.72 88.56 
+Q 259.92 88.56 464.113769 88.56 
+" clip-path="url(#p2c1cec1915)" style="fill: none; stroke: #24323d; stroke-width: 0.9; stroke-linecap: round"/>
+    <path d="M 459.913769 86.46 
+L 464.113769 88.56 
+L 459.913769 90.66 
+z
+" clip-path="url(#p2c1cec1915)" style="fill: #24323d; stroke: #24323d; stroke-width: 0.9; stroke-linecap: round"/>
+   </g>
+   <g id="line2d_6">
+    <path d="M 129.338182 91.08 
+L 129.338182 86.04 
+" clip-path="url(#p2c1cec1915)" style="fill: none; stroke: #24323d; stroke-width: 0.85; stroke-linecap: square"/>
+   </g>
+   <g id="line2d_7">
+    <path d="M 278.574545 91.08 
+L 278.574545 86.04 
+" clip-path="url(#p2c1cec1915)" style="fill: none; stroke: #24323d; stroke-width: 0.85; stroke-linecap: square"/>
+   </g>
+   <g id="line2d_8">
+    <path d="M 427.810909 91.08 
+L 427.810909 86.04 
+" clip-path="url(#p2c1cec1915)" style="fill: none; stroke: #24323d; stroke-width: 0.85; stroke-linecap: square"/>
+   </g>
+   <g id="text_1">
+    <!-- \textbf{Synchronous agent-environment loop} -->
+    <g style="fill: #24323d" transform="translate(54.72 15.035636) scale(0.088 -0.088)">
+     <defs>
+      <path id="NimbusRomNo9L-Medi-97" d="M 3097 3027 
+L 3097 4416 
+L 2905 4416 
+C 2860 4249 2809 4198 2700 4198 
+C 2643 4198 2572 4217 2432 4268 
+C 2131 4377 1926 4416 1683 4416 
+C 812 4416 281 3923 281 3116 
+C 281 2553 614 2150 1376 1785 
+L 1804 1580 
+C 2368 1312 2521 1145 2521 812 
+C 2521 371 2208 83 1715 83 
+C 1344 83 1024 243 780 556 
+C 608 793 518 1004 409 1452 
+L 224 1452 
+L 224 -128 
+L 409 -128 
+C 448 32 499 89 601 89 
+C 652 89 723 70 864 25 
+C 1184 -84 1420 -128 1696 -128 
+C 2643 -128 3283 416 3283 1222 
+C 3283 1702 2988 2182 2579 2387 
+L 1638 2854 
+C 1120 3110 979 3270 979 3577 
+C 979 3974 1248 4217 1683 4217 
+C 1971 4217 2240 4096 2470 3859 
+C 2688 3635 2790 3449 2918 3033 
+L 3097 3027 
+z
+" transform="scale(0.015625)"/>
+      <path id="NimbusRomNo9L-Medi-be" d="M 3072 2944 
+L 2105 2944 
+L 2105 2790 
+C 2380 2777 2457 2732 2457 2578 
+C 2457 2508 2444 2450 2387 2290 
+L 1952 1059 
+L 1491 2245 
+C 1363 2572 1363 2572 1363 2623 
+C 1363 2713 1440 2771 1600 2784 
+L 1702 2790 
+L 1702 2944 
+L 102 2944 
+L 102 2790 
+C 249 2771 288 2752 326 2694 
+C 345 2694 633 2066 742 1796 
+L 1510 -95 
+L 1395 -435 
+C 1286 -755 1120 -960 972 -960 
+C 915 -960 864 -909 864 -852 
+C 864 -845 864 -832 870 -813 
+C 876 -781 883 -749 883 -723 
+C 883 -537 729 -409 512 -409 
+C 275 -409 102 -576 102 -819 
+C 102 -1114 358 -1325 723 -1325 
+C 940 -1325 1126 -1249 1260 -1114 
+C 1395 -967 1523 -710 1747 -108 
+L 2700 2437 
+C 2809 2707 2873 2771 3072 2790 
+L 3072 2944 
+z
+" transform="scale(0.015625)"/>
+      <path id="NimbusRomNo9L-Medi-b3" d="M 1356 2944 
+L 134 2944 
+L 134 2790 
+C 416 2745 473 2681 473 2413 
+L 473 536 
+C 473 268 422 211 134 153 
+L 134 0 
+L 1676 0 
+L 1676 153 
+C 1440 185 1363 281 1363 517 
+L 1363 2222 
+C 1363 2247 1408 2311 1472 2369 
+C 1612 2502 1766 2579 1913 2579 
+C 2137 2579 2246 2407 2246 2052 
+L 2246 515 
+C 2246 280 2163 179 1945 153 
+L 1945 0 
+L 3449 0 
+L 3449 153 
+C 3200 172 3136 248 3136 515 
+L 3136 2109 
+C 3136 2655 2796 3008 2272 3008 
+C 1888 3008 1593 2828 1356 2452 
+L 1356 2944 
+z
+" transform="scale(0.015625)"/>
+      <path id="NimbusRomNo9L-Medi-a8" d="M 2636 716 
+C 2400 452 2233 364 1971 364 
+C 1414 364 1062 911 1062 1766 
+C 1062 2413 1267 2809 1600 2809 
+C 1702 2809 1798 2759 1836 2690 
+C 1868 2633 1868 2633 1868 2369 
+C 1875 2061 1990 1917 2227 1917 
+C 2496 1917 2662 2068 2662 2313 
+C 2662 2702 2233 3008 1670 3008 
+C 800 3008 160 2338 160 1433 
+C 160 565 736 -64 1529 -64 
+C 2022 -64 2380 134 2752 603 
+L 2636 716 
+z
+" transform="scale(0.015625)"/>
+      <path id="NimbusRomNo9L-Medi-ad" d="M 1331 4352 
+L 102 4352 
+L 102 4198 
+C 396 4138 441 4085 441 3812 
+L 441 534 
+C 441 267 390 210 102 153 
+L 102 0 
+L 1644 0 
+L 1644 153 
+C 1408 185 1331 280 1331 515 
+L 1331 2210 
+C 1331 2236 1376 2299 1440 2356 
+C 1580 2502 1734 2579 1881 2579 
+C 2105 2579 2214 2407 2214 2052 
+L 2214 515 
+C 2214 280 2131 179 1913 153 
+L 1913 0 
+L 3417 0 
+L 3417 153 
+C 3187 172 3104 267 3104 534 
+L 3104 2109 
+C 3104 2655 2764 3008 2240 3008 
+C 1900 3008 1664 2879 1331 2509 
+L 1331 4352 
+z
+" transform="scale(0.015625)"/>
+      <path id="NimbusRomNo9L-Medi-b7" d="M 1395 2944 
+L 185 2944 
+L 185 2790 
+C 460 2752 531 2669 531 2413 
+L 531 536 
+C 531 274 467 204 185 153 
+L 185 0 
+L 1888 0 
+L 1888 153 
+C 1497 179 1420 262 1420 658 
+L 1420 1864 
+C 1420 2196 1600 2471 1811 2471 
+C 1862 2471 1920 2426 1990 2324 
+C 2112 2152 2208 2094 2374 2094 
+C 2611 2094 2777 2273 2777 2522 
+C 2777 2796 2560 3008 2259 3008 
+C 1939 3008 1696 2835 1395 2406 
+L 1395 2944 
+z
+" transform="scale(0.015625)"/>
+      <path id="NimbusRomNo9L-Medi-b4" d="M 1606 3008 
+C 793 3008 160 2343 160 1487 
+C 160 587 768 -64 1606 -64 
+C 2432 -64 3046 593 3046 1468 
+C 3046 2350 2432 3008 1606 3008 
+z
+M 1612 2809 
+C 1984 2809 2105 2463 2105 1431 
+C 2105 461 1977 134 1606 134 
+C 1228 134 1100 455 1100 1374 
+C 1100 2482 1216 2809 1612 2809 
+z
+" transform="scale(0.015625)"/>
+      <path id="NimbusRomNo9L-Medi-ba" d="M 2195 -39 
+C 2470 57 2624 83 3040 127 
+L 3437 172 
+L 3437 320 
+C 3155 332 3078 414 3078 683 
+L 3078 2944 
+L 1792 2944 
+L 1792 2790 
+C 2112 2765 2188 2690 2188 2420 
+L 2188 646 
+C 1977 421 1843 352 1664 352 
+C 1401 352 1305 478 1305 800 
+L 1305 2944 
+L 102 2944 
+L 102 2790 
+C 364 2739 416 2683 416 2417 
+L 416 825 
+C 416 268 736 -64 1267 -64 
+C 1600 -64 1824 38 2195 358 
+L 2195 -39 
+z
+" transform="scale(0.015625)"/>
+      <path id="NimbusRomNo9L-Medi-b8" d="M 2176 2079 
+L 2176 2995 
+L 2035 2995 
+C 1996 2899 1958 2867 1881 2867 
+C 1843 2867 1779 2879 1676 2911 
+C 1465 2982 1318 3008 1177 3008 
+C 595 3008 172 2614 172 2085 
+C 172 1670 435 1380 1081 1110 
+C 1516 921 1696 764 1696 562 
+C 1696 317 1504 153 1216 153 
+C 768 153 473 436 339 984 
+L 160 984 
+L 160 -58 
+L 320 -58 
+C 390 76 428 121 486 121 
+C 518 121 569 108 633 83 
+C 806 6 1145 -64 1324 -64 
+C 1907 -64 2310 329 2310 896 
+C 2310 1342 2060 1613 1427 1877 
+C 992 2060 812 2217 812 2431 
+C 812 2639 992 2796 1235 2796 
+C 1401 2796 1574 2727 1715 2595 
+C 1849 2469 1920 2356 2016 2079 
+L 2176 2079 
+z
+" transform="scale(0.015625)"/>
+      <path id="NimbusRomNo9L-Medi-a6" d="M 3027 429 
+L 2963 366 
+C 2944 347 2924 341 2892 341 
+C 2803 341 2758 397 2758 498 
+L 2758 2141 
+C 2758 2670 2272 3008 1491 3008 
+C 768 3008 281 2683 281 2211 
+C 281 1953 435 1795 697 1795 
+C 953 1795 1132 1946 1132 2160 
+C 1132 2249 1094 2330 1017 2431 
+C 960 2494 940 2532 940 2570 
+C 940 2702 1120 2803 1344 2803 
+C 1715 2803 1881 2633 1881 2249 
+L 1881 1789 
+C 1120 1562 806 1436 569 1279 
+C 294 1090 160 876 160 605 
+C 160 221 460 -64 870 -64 
+C 1235 -64 1529 64 1881 378 
+C 1952 57 2092 -64 2406 -64 
+C 2681 -64 2880 38 3123 296 
+L 3027 429 
+z
+M 1875 655 
+C 1702 460 1574 385 1420 385 
+C 1228 385 1094 555 1094 807 
+C 1094 1172 1363 1436 1875 1568 
+L 1875 655 
+z
+" transform="scale(0.015625)"/>
+      <path id="NimbusRomNo9L-Medi-ac" d="M 3084 2540 
+L 3084 2880 
+L 2252 2880 
+C 1971 2969 1792 3008 1536 3008 
+C 774 3008 236 2586 236 1980 
+C 236 1764 320 1553 467 1375 
+C 608 1222 729 1139 1030 1011 
+C 524 844 268 612 268 287 
+C 268 25 384 -90 793 -237 
+C 390 -295 179 -462 179 -737 
+C 179 -1126 659 -1344 1465 -1344 
+C 2528 -1344 3091 -1005 3091 -341 
+C 3091 153 2694 448 2041 448 
+L 1625 448 
+C 1113 448 985 490 985 661 
+C 985 844 1164 979 1420 979 
+L 1708 973 
+C 2009 973 2169 1011 2387 1139 
+C 2675 1323 2822 1583 2822 1919 
+C 2822 2172 2745 2363 2566 2540 
+L 3084 2540 
+z
+M 2073 -321 
+C 2419 -321 2585 -435 2585 -656 
+C 2585 -965 2233 -1140 1600 -1140 
+C 1036 -1140 742 -985 742 -690 
+C 742 -549 787 -475 966 -321 
+L 2073 -321 
+z
+M 1536 2809 
+C 1836 2809 1958 2567 1958 1974 
+C 1958 1381 1836 1152 1536 1152 
+C 1228 1152 1113 1381 1113 1974 
+C 1113 2573 1235 2809 1536 2809 
+z
+" transform="scale(0.015625)"/>
+      <path id="NimbusRomNo9L-Medi-aa" d="M 2572 811 
+C 2316 508 2118 396 1843 396 
+C 1593 396 1408 508 1273 725 
+C 1158 923 1107 1127 1081 1555 
+L 2694 1555 
+C 2656 2090 2560 2389 2355 2631 
+C 2144 2879 1849 3008 1497 3008 
+C 697 3008 160 2377 160 1449 
+C 160 545 684 -64 1478 -64 
+C 1996 -64 2310 140 2726 725 
+L 2572 811 
+z
+M 1049 1792 
+C 1068 2555 1184 2809 1497 2809 
+C 1676 2809 1798 2707 1849 2510 
+C 1881 2389 1894 2211 1907 1887 
+L 1907 1792 
+L 1049 1792 
+z
+" transform="scale(0.015625)"/>
+      <path id="NimbusRomNo9L-Medi-b9" d="M 1952 2944 
+L 1350 2944 
+L 1350 4025 
+L 1190 4025 
+C 800 3475 544 3187 128 2835 
+L 128 2662 
+L 460 2662 
+L 460 606 
+C 460 192 736 -64 1177 -64 
+C 1606 -64 1862 128 2124 650 
+L 1964 720 
+C 1836 479 1734 390 1600 390 
+C 1420 390 1350 498 1350 752 
+L 1350 2662 
+L 1952 2662 
+L 1952 2944 
+z
+" transform="scale(0.015625)"/>
+      <path id="NimbusRomNo9L-Medi-f1" d="M 1836 1830 
+L 281 1830 
+L 281 1088 
+L 1836 1088 
+L 1836 1830 
+z
+" transform="scale(0.015625)"/>
+      <path id="NimbusRomNo9L-Medi-bb" d="M 3104 2944 
+L 2137 2944 
+L 2137 2790 
+C 2412 2777 2489 2733 2489 2581 
+C 2489 2512 2464 2411 2419 2297 
+L 1958 1145 
+L 1452 2429 
+C 1408 2550 1395 2588 1395 2626 
+C 1395 2721 1459 2765 1619 2777 
+C 1632 2777 1683 2784 1734 2790 
+L 1734 2944 
+L 134 2944 
+L 134 2790 
+C 281 2771 320 2752 358 2695 
+C 371 2702 672 2069 774 1810 
+L 1542 -64 
+L 1708 -64 
+L 2732 2442 
+C 2854 2721 2905 2771 3104 2790 
+L 3104 2944 
+z
+" transform="scale(0.015625)"/>
+      <path id="NimbusRomNo9L-Medi-ae" d="M 1331 2944 
+L 102 2944 
+L 102 2790 
+C 384 2733 441 2675 441 2413 
+L 441 536 
+C 441 274 396 223 102 153 
+L 102 0 
+L 1632 0 
+L 1632 153 
+C 1408 185 1331 274 1331 517 
+L 1331 2944 
+z
+M 883 4416 
+C 608 4416 384 4191 384 3923 
+C 384 3635 595 3423 876 3423 
+C 1158 3423 1376 3635 1376 3916 
+C 1376 4191 1158 4416 883 4416 
+z
+" transform="scale(0.015625)"/>
+      <path id="NimbusRomNo9L-Medi-b2" d="M 1324 2944 
+L 102 2944 
+L 102 2790 
+C 384 2752 454 2675 454 2413 
+L 454 536 
+C 454 274 384 204 102 153 
+L 102 0 
+L 1638 0 
+L 1638 153 
+C 1414 185 1344 274 1344 517 
+L 1344 2222 
+C 1344 2260 1446 2381 1529 2445 
+C 1664 2534 1772 2579 1881 2579 
+C 2131 2579 2227 2433 2227 2052 
+L 2227 515 
+C 2227 255 2156 172 1920 153 
+L 1920 0 
+L 3417 0 
+L 3417 153 
+C 3193 179 3116 274 3116 515 
+L 3116 2210 
+C 3116 2242 3219 2363 3302 2426 
+C 3443 2534 3552 2579 3661 2579 
+C 3904 2579 4000 2426 4000 2052 
+L 4000 515 
+C 4000 248 3929 172 3686 153 
+L 3686 0 
+L 5209 0 
+L 5209 153 
+C 4960 166 4889 242 4889 515 
+L 4889 2109 
+C 4889 2655 4550 3008 4025 3008 
+C 3661 3008 3417 2860 3084 2452 
+C 2892 2854 2668 3008 2265 3008 
+C 1862 3008 1568 2835 1324 2452 
+L 1324 2944 
+z
+" transform="scale(0.015625)"/>
+      <path id="NimbusRomNo9L-Medi-b1" d="M 1318 4352 
+L 102 4352 
+L 102 4198 
+C 326 4178 428 4062 428 3824 
+L 428 540 
+C 428 301 320 172 102 153 
+L 102 0 
+L 1632 0 
+L 1632 153 
+C 1420 160 1318 282 1318 540 
+L 1318 4352 
+z
+" transform="scale(0.015625)"/>
+      <path id="NimbusRomNo9L-Medi-b5" d="M 1356 2944 
+L 134 2944 
+L 134 2790 
+C 416 2745 480 2681 480 2413 
+L 480 -783 
+C 480 -1044 428 -1101 121 -1152 
+L 121 -1280 
+L 1868 -1280 
+L 1868 -1152 
+C 1478 -1133 1369 -1006 1369 -580 
+L 1369 319 
+C 1676 19 1843 -64 2124 -64 
+C 2841 -64 3353 596 3353 1528 
+C 3353 2403 2873 3008 2163 3008 
+C 1785 3008 1555 2860 1356 2491 
+L 1356 2944 
+z
+M 1369 2202 
+C 1369 2246 1427 2347 1504 2428 
+C 1632 2567 1779 2643 1920 2643 
+C 2252 2643 2406 2265 2406 1440 
+C 2406 659 2227 288 1862 288 
+C 1651 288 1465 432 1369 672 
+L 1369 2202 
+z
+" transform="scale(0.015625)"/>
+     </defs>
+     <use xlink:href="#NimbusRomNo9L-Medi-97" transform="scale(0.996264)"/>
+     <use xlink:href="#NimbusRomNo9L-Medi-be" transform="translate(55.391677 0) scale(0.996264)"/>
+     <use xlink:href="#NimbusRomNo9L-Medi-b3" transform="translate(105.204877 0) scale(0.996264)"/>
+     <use xlink:href="#NimbusRomNo9L-Medi-a8" transform="translate(160.596554 0) scale(0.996264)"/>
+     <use xlink:href="#NimbusRomNo9L-Medi-ad" transform="translate(204.830123 0) scale(0.996264)"/>
+     <use xlink:href="#NimbusRomNo9L-Medi-b7" transform="translate(260.2218 0) scale(0.996264)"/>
+     <use xlink:href="#NimbusRomNo9L-Medi-b4" transform="translate(302.66279 0) scale(0.996264)"/>
+     <use xlink:href="#NimbusRomNo9L-Medi-b3" transform="translate(352.47599 0) scale(0.996264)"/>
+     <use xlink:href="#NimbusRomNo9L-Medi-b4" transform="translate(407.867667 0) scale(0.996264)"/>
+     <use xlink:href="#NimbusRomNo9L-Medi-ba" transform="translate(457.680868 0) scale(0.996264)"/>
+     <use xlink:href="#NimbusRomNo9L-Medi-b8" transform="translate(513.072545 0) scale(0.996264)"/>
+     <use xlink:href="#NimbusRomNo9L-Medi-a6" transform="translate(576.732851 0) scale(0.996264)"/>
+     <use xlink:href="#NimbusRomNo9L-Medi-ac" transform="translate(626.546052 0) scale(0.996264)"/>
+     <use xlink:href="#NimbusRomNo9L-Medi-aa" transform="translate(676.359252 0) scale(0.996264)"/>
+     <use xlink:href="#NimbusRomNo9L-Medi-b3" transform="translate(720.592821 0) scale(0.996264)"/>
+     <use xlink:href="#NimbusRomNo9L-Medi-b9" transform="translate(775.984498 0) scale(0.996264)"/>
+     <use xlink:href="#NimbusRomNo9L-Medi-f1" transform="translate(809.159728 0) scale(0.996264)"/>
+     <use xlink:href="#NimbusRomNo9L-Medi-aa" transform="translate(842.334957 0) scale(0.996264)"/>
+     <use xlink:href="#NimbusRomNo9L-Medi-b3" transform="translate(886.568526 0) scale(0.996264)"/>
+     <use xlink:href="#NimbusRomNo9L-Medi-bb" transform="translate(937.976089 0) scale(0.996264)"/>
+     <use xlink:href="#NimbusRomNo9L-Medi-ae" transform="translate(987.78929 0) scale(0.996264)"/>
+     <use xlink:href="#NimbusRomNo9L-Medi-b7" transform="translate(1015.48446 0) scale(0.996264)"/>
+     <use xlink:href="#NimbusRomNo9L-Medi-b4" transform="translate(1057.925449 0) scale(0.996264)"/>
+     <use xlink:href="#NimbusRomNo9L-Medi-b3" transform="translate(1107.73865 0) scale(0.996264)"/>
+     <use xlink:href="#NimbusRomNo9L-Medi-b2" transform="translate(1163.130327 0) scale(0.996264)"/>
+     <use xlink:href="#NimbusRomNo9L-Medi-aa" transform="translate(1246.118757 0) scale(0.996264)"/>
+     <use xlink:href="#NimbusRomNo9L-Medi-b3" transform="translate(1290.352326 0) scale(0.996264)"/>
+     <use xlink:href="#NimbusRomNo9L-Medi-b9" transform="translate(1345.744003 0) scale(0.996264)"/>
+     <use xlink:href="#NimbusRomNo9L-Medi-b1" transform="translate(1403.825833 0) scale(0.996264)"/>
+     <use xlink:href="#NimbusRomNo9L-Medi-b4" transform="translate(1431.521002 0) scale(0.996264)"/>
+     <use xlink:href="#NimbusRomNo9L-Medi-b4" transform="translate(1481.334203 0) scale(0.996264)"/>
+     <use xlink:href="#NimbusRomNo9L-Medi-b5" transform="translate(1531.147403 0) scale(0.996264)"/>
+    </g>
+   </g>
+   <g id="text_2">
+    <!-- Time -->
+    <g style="fill: #24323d" transform="translate(32.414243 90.399096) scale(0.08 -0.08)">
+     <defs>
+      <path id="NimbusRomNo9L-Regu-98" d="M 1625 3955 
+L 1625 765 
+C 1625 223 1555 153 1024 121 
+L 1024 0 
+L 2892 0 
+L 2892 121 
+C 2368 147 2278 230 2278 695 
+L 2278 3955 
+L 2624 3955 
+C 3353 3955 3494 3840 3641 3138 
+L 3795 3138 
+L 3757 4224 
+L 147 4224 
+L 108 3138 
+L 262 3138 
+C 416 3834 563 3955 1280 3955 
+L 1625 3955 
+z
+" transform="scale(0.015625)"/>
+      <path id="NimbusRomNo9L-Regu-ae" d="M 1120 2944 
+L 128 2592 
+L 128 2496 
+L 179 2502 
+C 256 2515 339 2521 396 2521 
+C 550 2521 608 2419 608 2137 
+L 608 652 
+C 608 192 544 121 102 96 
+L 102 0 
+L 1619 0 
+L 1619 96 
+C 1196 128 1145 192 1145 652 
+L 1145 2924 
+L 1120 2944 
+z
+M 819 4352 
+C 646 4352 499 4204 499 4025 
+C 499 3846 640 3699 819 3699 
+C 1004 3699 1152 3839 1152 4025 
+C 1152 4204 1004 4352 819 4352 
+z
+" transform="scale(0.015625)"/>
+      <path id="NimbusRomNo9L-Regu-b2" d="M 121 2547 
+C 204 2566 256 2572 326 2572 
+C 492 2572 550 2470 550 2163 
+L 550 544 
+C 550 198 460 102 102 96 
+L 102 0 
+L 1523 0 
+L 1523 96 
+C 1184 108 1088 179 1088 428 
+L 1088 2233 
+C 1088 2246 1139 2310 1184 2355 
+C 1344 2502 1619 2611 1843 2611 
+C 2124 2611 2265 2387 2265 1939 
+L 2265 550 
+C 2265 192 2195 121 1830 96 
+L 1830 0 
+L 3264 0 
+L 3264 96 
+C 2899 102 2803 211 2803 608 
+L 2803 2220 
+C 2995 2496 3206 2611 3501 2611 
+C 3865 2611 3981 2438 3981 1907 
+L 3981 556 
+C 3981 192 3929 140 3558 96 
+L 3558 0 
+L 4960 0 
+L 4960 96 
+L 4793 108 
+C 4601 121 4518 236 4518 486 
+L 4518 1804 
+C 4518 2560 4269 2944 3776 2944 
+C 3405 2944 3078 2777 2732 2406 
+C 2617 2771 2400 2944 2054 2944 
+C 1772 2944 1593 2854 1062 2451 
+L 1062 2931 
+L 1017 2944 
+C 691 2822 473 2751 121 2655 
+L 121 2547 
+z
+" transform="scale(0.015625)"/>
+      <path id="NimbusRomNo9L-Regu-aa" d="M 2611 1052 
+C 2304 564 2028 377 1619 377 
+C 1254 377 979 564 793 930 
+C 678 1174 633 1386 620 1779 
+L 2592 1779 
+C 2540 2193 2476 2377 2316 2580 
+C 2124 2809 1830 2944 1497 2944 
+C 1177 2944 876 2828 633 2612 
+C 332 2351 160 1900 160 1374 
+C 160 486 620 -64 1356 -64 
+C 1964 -64 2444 313 2713 1007 
+L 2611 1052 
+z
+M 633 1984 
+C 704 2478 921 2713 1312 2713 
+C 1702 2713 1856 2535 1939 1984 
+L 633 1984 
+z
+" transform="scale(0.015625)"/>
+     </defs>
+     <use xlink:href="#NimbusRomNo9L-Regu-98" transform="scale(0.996264)"/>
+     <use xlink:href="#NimbusRomNo9L-Regu-ae" transform="translate(57.384904 0) scale(0.996264)"/>
+     <use xlink:href="#NimbusRomNo9L-Regu-b2" transform="translate(85.080074 0) scale(0.996264)"/>
+     <use xlink:href="#NimbusRomNo9L-Regu-aa" transform="translate(162.588444 0) scale(0.996264)"/>
+    </g>
+   </g>
+   <g id="text_3">
+    <!-- \textbf{Env} -->
+    <g style="fill: #24323d" transform="translate(35.211022 70.694115) scale(0.082 -0.082)">
+     <defs>
+      <path id="NimbusRomNo9L-Medi-89" d="M 3795 4352 
+L 102 4352 
+L 102 4191 
+C 544 4165 665 4062 665 3734 
+L 665 617 
+C 665 282 576 211 102 160 
+L 102 0 
+L 3846 0 
+L 4102 1338 
+L 3923 1338 
+C 3725 906 3597 726 3366 539 
+C 3072 301 2720 198 2233 198 
+C 1824 198 1702 282 1702 559 
+L 1702 2117 
+C 2400 2117 2662 1866 2739 1119 
+L 2905 1119 
+L 2905 3296 
+L 2739 3296 
+C 2643 2562 2393 2330 1702 2336 
+L 1702 3831 
+C 1702 4076 1785 4134 2118 4134 
+C 3161 4134 3475 3915 3635 3058 
+L 3795 3058 
+L 3795 4352 
+z
+" transform="scale(0.015625)"/>
+     </defs>
+     <use xlink:href="#NimbusRomNo9L-Medi-89" transform="scale(0.996264)"/>
+     <use xlink:href="#NimbusRomNo9L-Medi-b3" transform="translate(66.450031 0) scale(0.996264)"/>
+     <use xlink:href="#NimbusRomNo9L-Medi-bb" transform="translate(117.857595 0) scale(0.996264)"/>
+    </g>
+   </g>
+   <g id="text_4">
+    <!-- \textbf{Agent} -->
+    <g style="fill: #24323d" transform="translate(28.087466 36.134115) scale(0.082 -0.082)">
+     <defs>
+      <path id="NimbusRomNo9L-Medi-85" d="M 4409 160 
+L 4384 160 
+C 4134 160 4032 296 3712 1065 
+L 2284 4416 
+L 2105 4416 
+L 684 921 
+C 441 316 364 218 57 160 
+L 57 0 
+L 1356 0 
+L 1356 160 
+C 979 186 832 257 832 426 
+C 832 511 883 674 1017 1026 
+L 1113 1280 
+L 2553 1280 
+C 2771 772 2848 537 2848 394 
+C 2848 257 2764 192 2540 179 
+C 2508 179 2425 173 2336 160 
+L 2336 0 
+L 4409 0 
+L 4409 160 
+z
+M 1209 1529 
+L 1811 3072 
+L 2457 1529 
+L 1209 1529 
+z
+" transform="scale(0.015625)"/>
+     </defs>
+     <use xlink:href="#NimbusRomNo9L-Medi-85" transform="scale(0.996264)"/>
+     <use xlink:href="#NimbusRomNo9L-Medi-ac" transform="translate(71.929985 0) scale(0.996264)"/>
+     <use xlink:href="#NimbusRomNo9L-Medi-aa" transform="translate(121.743185 0) scale(0.996264)"/>
+     <use xlink:href="#NimbusRomNo9L-Medi-b3" transform="translate(165.976754 0) scale(0.996264)"/>
+     <use xlink:href="#NimbusRomNo9L-Medi-b9" transform="translate(221.368431 0) scale(0.996264)"/>
+    </g>
+   </g>
+   <g id="text_5">
+    <!-- 0 -->
+    <g style="fill: #24323d" transform="translate(127.495095 97.518376) scale(0.074 -0.074)">
+     <defs>
+      <path id="NimbusRomNo9L-Regu-d4" d="M 1625 4352 
+C 1273 4352 1004 4243 768 4019 
+C 396 3661 153 2924 153 2176 
+C 153 1478 364 729 665 371 
+C 902 89 1228 -64 1600 -64 
+C 1926 -64 2201 44 2432 268 
+C 2803 620 3046 1363 3046 2137 
+C 3046 3449 2464 4352 1625 4352 
+z
+M 1606 4185 
+C 2144 4185 2432 3462 2432 2124 
+C 2432 787 2150 102 1600 102 
+C 1049 102 768 787 768 2118 
+C 768 3475 1056 4185 1606 4185 
+z
+" transform="scale(0.015625)"/>
+     </defs>
+     <use xlink:href="#NimbusRomNo9L-Regu-d4" transform="scale(0.996264)"/>
+    </g>
+   </g>
+   <g id="text_6">
+    <!-- 1 -->
+    <g style="fill: #24323d" transform="translate(276.731459 97.518376) scale(0.074 -0.074)">
+     <defs>
+      <path id="NimbusRomNo9L-Regu-cb" d="M 1862 4352 
+L 710 3776 
+L 710 3686 
+C 787 3718 857 3743 883 3756 
+C 998 3801 1107 3826 1171 3826 
+C 1305 3826 1363 3731 1363 3525 
+L 1363 599 
+C 1363 386 1312 238 1209 179 
+C 1113 121 1024 102 755 96 
+L 755 0 
+L 2521 0 
+L 2521 96 
+C 2016 102 1913 167 1913 477 
+L 1913 4339 
+L 1862 4352 
+z
+" transform="scale(0.015625)"/>
+     </defs>
+     <use xlink:href="#NimbusRomNo9L-Regu-cb" transform="scale(0.996264)"/>
+    </g>
+   </g>
+   <g id="text_7">
+    <!-- 2 -->
+    <g style="fill: #24323d" transform="translate(425.967822 97.518376) scale(0.074 -0.074)">
+     <defs>
+      <path id="NimbusRomNo9L-Regu-cc" d="M 3040 879 
+L 2956 912 
+C 2720 544 2636 486 2348 486 
+L 819 486 
+L 1894 1621 
+C 2464 2221 2713 2711 2713 3214 
+C 2713 3858 2195 4352 1529 4352 
+C 1177 4352 844 4211 608 3955 
+C 403 3736 307 3530 198 3072 
+L 332 3039 
+C 588 3671 819 3878 1260 3878 
+C 1798 3878 2163 3510 2163 2969 
+C 2163 2466 1868 1866 1331 1292 
+L 192 76 
+L 192 0 
+L 2688 0 
+L 3040 879 
+z
+" transform="scale(0.015625)"/>
+     </defs>
+     <use xlink:href="#NimbusRomNo9L-Regu-cc" transform="scale(0.996264)"/>
+    </g>
+   </g>
+   <g id="text_8">
+    <!-- Time step -->
+    <g style="fill: #24323d" transform="translate(244.231031 110.594537) scale(0.08 -0.08)">
+     <defs>
+      <path id="NimbusRomNo9L-Regu-b8" d="M 2016 2009 
+L 1990 2880 
+L 1920 2880 
+L 1907 2867 
+C 1849 2822 1843 2815 1817 2815 
+C 1779 2815 1715 2828 1644 2860 
+C 1504 2918 1363 2944 1196 2944 
+C 691 2944 326 2617 326 2155 
+C 326 1796 531 1539 1075 1231 
+L 1446 1019 
+C 1670 891 1779 737 1779 538 
+C 1779 256 1574 76 1248 76 
+C 1030 76 832 160 710 301 
+C 576 461 518 609 435 974 
+L 332 974 
+L 332 -26 
+L 416 -26 
+C 460 38 486 51 563 51 
+C 620 51 710 38 857 0 
+C 1036 -39 1209 -64 1324 -64 
+C 1817 -64 2227 307 2227 756 
+C 2227 1077 2073 1289 1689 1520 
+L 998 1930 
+C 819 2033 723 2193 723 2366 
+C 723 2623 921 2803 1216 2803 
+C 1580 2803 1772 2585 1920 2014 
+L 2016 2009 
+z
+" transform="scale(0.015625)"/>
+      <path id="NimbusRomNo9L-Regu-b9" d="M 1632 2880 
+L 985 2880 
+L 985 3622 
+C 985 3686 979 3705 940 3705 
+C 896 3648 857 3590 812 3526 
+C 569 3174 294 2867 192 2841 
+C 121 2796 83 2751 83 2719 
+C 83 2700 89 2687 108 2675 
+L 448 2675 
+L 448 748 
+C 448 211 640 -64 1017 -64 
+C 1331 -64 1574 89 1785 422 
+L 1702 492 
+C 1568 332 1459 268 1318 268 
+C 1081 268 985 441 985 844 
+L 985 2675 
+L 1632 2675 
+L 1632 2880 
+z
+" transform="scale(0.015625)"/>
+      <path id="NimbusRomNo9L-Regu-b5" d="M 57 2515 
+C 115 2521 160 2521 217 2521 
+C 435 2521 480 2457 480 2157 
+L 480 -839 
+C 480 -1172 409 -1242 32 -1280 
+L 32 -1389 
+L 1580 -1389 
+L 1580 -1280 
+C 1100 -1274 1017 -1203 1017 -798 
+L 1017 211 
+C 1241 0 1395 -64 1664 -64 
+C 2419 -64 3008 652 3008 1580 
+C 3008 2374 2560 2944 1939 2944 
+C 1580 2944 1299 2783 1017 2438 
+L 1017 2931 
+L 979 2944 
+C 633 2809 409 2726 57 2617 
+L 57 2515 
+z
+M 1017 2137 
+C 1017 2329 1376 2559 1670 2559 
+C 2144 2559 2457 2073 2457 1331 
+C 2457 620 2144 140 1683 140 
+C 1382 140 1017 371 1017 563 
+L 1017 2137 
+z
+" transform="scale(0.015625)"/>
+     </defs>
+     <use xlink:href="#NimbusRomNo9L-Regu-98" transform="scale(0.996264)"/>
+     <use xlink:href="#NimbusRomNo9L-Regu-ae" transform="translate(57.384904 0) scale(0.996264)"/>
+     <use xlink:href="#NimbusRomNo9L-Regu-b2" transform="translate(85.080074 0) scale(0.996264)"/>
+     <use xlink:href="#NimbusRomNo9L-Regu-aa" transform="translate(162.588444 0) scale(0.996264)"/>
+     <use xlink:href="#NimbusRomNo9L-Regu-b8" transform="translate(231.728613 0) scale(0.996264)"/>
+     <use xlink:href="#NimbusRomNo9L-Regu-b9" transform="translate(270.482319 0) scale(0.996264)"/>
+     <use xlink:href="#NimbusRomNo9L-Regu-aa" transform="translate(298.177489 0) scale(0.996264)"/>
+     <use xlink:href="#NimbusRomNo9L-Regu-b5" transform="translate(342.411057 0) scale(0.996264)"/>
+    </g>
+   </g>
+   <g id="patch_3">
+    <path d="M 58.32 78.48 
+L 125.738182 78.48 
+Q 128.762182 78.48 128.762182 75.456 
+L 128.762182 62.064 
+Q 128.762182 59.04 125.738182 59.04 
+L 58.32 59.04 
+Q 55.296 59.04 55.296 62.064 
+L 55.296 75.456 
+Q 55.296 78.48 58.32 78.48 
+z
+" clip-path="url(#p2c1cec1915)" style="fill: #f6ebe5; stroke: #a6502b; stroke-width: 0.95; stroke-linejoin: miter"/>
+   </g>
+   <g id="patch_4">
+    <path d="M 207.556364 78.48 
+L 274.974545 78.48 
+Q 277.998545 78.48 277.998545 75.456 
+L 277.998545 62.064 
+Q 277.998545 59.04 274.974545 59.04 
+L 207.556364 59.04 
+Q 204.532364 59.04 204.532364 62.064 
+L 204.532364 75.456 
+Q 204.532364 78.48 207.556364 78.48 
+z
+" clip-path="url(#p2c1cec1915)" style="fill: #f6ebe5; stroke: #a6502b; stroke-width: 0.95; stroke-linejoin: miter"/>
+   </g>
+   <g id="patch_5">
+    <path d="M 356.792727 78.48 
+L 424.210909 78.48 
+Q 427.234909 78.48 427.234909 75.456 
+L 427.234909 62.064 
+Q 427.234909 59.04 424.210909 59.04 
+L 356.792727 59.04 
+Q 353.768727 59.04 353.768727 62.064 
+L 353.768727 75.456 
+Q 353.768727 78.48 356.792727 78.48 
+z
+" clip-path="url(#p2c1cec1915)" style="fill: #f6ebe5; stroke: #a6502b; stroke-width: 0.95; stroke-linejoin: miter"/>
+   </g>
+   <g id="patch_6">
+    <path d="M 132.938182 43.92 
+L 200.356364 43.92 
+Q 203.380364 43.92 203.380364 40.896 
+L 203.380364 27.504 
+Q 203.380364 24.48 200.356364 24.48 
+L 132.938182 24.48 
+Q 129.914182 24.48 129.914182 27.504 
+L 129.914182 40.896 
+Q 129.914182 43.92 132.938182 43.92 
+z
+" clip-path="url(#p2c1cec1915)" style="fill: #e8eef5; stroke: #234679; stroke-width: 0.95; stroke-linejoin: miter"/>
+   </g>
+   <g id="patch_7">
+    <path d="M 282.174545 43.92 
+L 349.592727 43.92 
+Q 352.616727 43.92 352.616727 40.896 
+L 352.616727 27.504 
+Q 352.616727 24.48 349.592727 24.48 
+L 282.174545 24.48 
+Q 279.150545 24.48 279.150545 27.504 
+L 279.150545 40.896 
+Q 279.150545 43.92 282.174545 43.92 
+z
+" clip-path="url(#p2c1cec1915)" style="fill: #e8eef5; stroke: #234679; stroke-width: 0.95; stroke-linejoin: miter"/>
+   </g>
+   <g id="text_9">
+    <!-- Step -->
+    <g style="fill: #24323d" transform="translate(86.006563 70.323237) scale(0.068 -0.068)">
+     <defs>
+      <path id="NimbusRomNo9L-Regu-97" d="M 2860 4313 
+L 2726 4313 
+C 2700 4166 2630 4095 2521 4095 
+C 2457 4095 2348 4121 2240 4172 
+C 2003 4300 1766 4352 1561 4352 
+C 1286 4352 1004 4243 793 4057 
+C 569 3859 454 3590 454 3257 
+C 454 2745 736 2387 1452 2009 
+C 1913 1766 2246 1504 2406 1260 
+C 2464 1177 2496 1043 2496 889 
+C 2496 460 2176 166 1708 166 
+C 1139 166 736 518 416 1299 
+L 268 1299 
+L 460 -58 
+L 601 -58 
+C 608 38 684 128 780 128 
+C 851 128 960 102 1081 57 
+C 1324 -13 1580 -64 1836 -64 
+C 2572 -64 3142 441 3142 1100 
+C 3142 1625 2790 2041 1945 2496 
+C 1273 2867 1004 3148 1004 3494 
+C 1004 3846 1273 4089 1670 4089 
+C 1958 4089 2227 3968 2451 3737 
+C 2649 3533 2739 3366 2841 2988 
+L 3001 2988 
+L 2860 4313 
+z
+" transform="scale(0.015625)"/>
+     </defs>
+     <use xlink:href="#NimbusRomNo9L-Regu-97" transform="scale(0.996264)"/>
+     <use xlink:href="#NimbusRomNo9L-Regu-b9" transform="translate(55.391677 0) scale(0.996264)"/>
+     <use xlink:href="#NimbusRomNo9L-Regu-aa" transform="translate(83.086847 0) scale(0.996264)"/>
+     <use xlink:href="#NimbusRomNo9L-Regu-b5" transform="translate(127.320415 0) scale(0.996264)"/>
+    </g>
+   </g>
+   <g id="text_10">
+    <!-- Step -->
+    <g style="fill: #24323d" transform="translate(235.242926 70.323237) scale(0.068 -0.068)">
+     <use xlink:href="#NimbusRomNo9L-Regu-97" transform="scale(0.996264)"/>
+     <use xlink:href="#NimbusRomNo9L-Regu-b9" transform="translate(55.391677 0) scale(0.996264)"/>
+     <use xlink:href="#NimbusRomNo9L-Regu-aa" transform="translate(83.086847 0) scale(0.996264)"/>
+     <use xlink:href="#NimbusRomNo9L-Regu-b5" transform="translate(127.320415 0) scale(0.996264)"/>
+    </g>
+   </g>
+   <g id="text_11">
+    <!-- Step -->
+    <g style="fill: #24323d" transform="translate(384.47929 70.323237) scale(0.068 -0.068)">
+     <use xlink:href="#NimbusRomNo9L-Regu-97" transform="scale(0.996264)"/>
+     <use xlink:href="#NimbusRomNo9L-Regu-b9" transform="translate(55.391677 0) scale(0.996264)"/>
+     <use xlink:href="#NimbusRomNo9L-Regu-aa" transform="translate(83.086847 0) scale(0.996264)"/>
+     <use xlink:href="#NimbusRomNo9L-Regu-b5" transform="translate(127.320415 0) scale(0.996264)"/>
+    </g>
+   </g>
+   <g id="text_12">
+    <!-- Agent Step -->
+    <g style="fill: #24323d" transform="translate(149.717314 35.947148) scale(0.076 -0.076)">
+     <defs>
+      <path id="NimbusRomNo9L-Regu-85" d="M 4518 121 
+C 4230 141 4166 205 3942 686 
+L 2348 4288 
+L 2220 4288 
+L 889 1187 
+C 480 238 403 134 96 121 
+L 96 0 
+L 1363 0 
+L 1363 121 
+C 1056 121 928 205 928 387 
+C 928 465 947 556 979 641 
+L 1273 1401 
+L 2950 1401 
+L 3212 777 
+C 3289 602 3334 433 3334 342 
+C 3334 179 3225 128 2886 121 
+L 2886 0 
+L 4518 0 
+L 4518 121 
+z
+M 1382 1664 
+L 2118 3392 
+L 2860 1664 
+L 1382 1664 
+z
+" transform="scale(0.015625)"/>
+      <path id="NimbusRomNo9L-Regu-ac" d="M 3008 2438 
+L 3008 2688 
+L 2515 2688 
+C 2387 2688 2291 2734 2163 2796 
+L 2022 2847 
+C 1849 2911 1676 2944 1510 2944 
+C 915 2944 441 2438 441 1877 
+C 441 1489 614 1255 1036 1049 
+C 915 934 800 826 761 794 
+C 550 610 467 483 467 356 
+C 467 223 544 147 806 19 
+C 352 -316 179 -529 179 -767 
+C 179 -1108 678 -1389 1286 -1389 
+C 1766 -1389 2265 -1223 2598 -954 
+C 2841 -754 2950 -548 2950 -303 
+C 2950 96 2649 363 2176 382 
+L 1350 420 
+C 1011 432 851 490 851 591 
+C 851 718 1062 941 1235 992 
+C 1292 985 1337 979 1356 979 
+C 1478 966 1561 960 1600 960 
+C 1836 960 2092 1056 2291 1224 
+C 2502 1397 2598 1612 2598 1920 
+C 2598 2099 2566 2241 2476 2438 
+L 3008 2438 
+z
+M 940 0 
+C 1152 -46 1664 -84 1977 -84 
+C 2560 -84 2771 -168 2771 -400 
+C 2771 -773 2284 -1024 1561 -1024 
+C 998 -1024 627 -838 627 -554 
+C 627 -406 672 -322 940 0 
+z
+M 972 2130 
+C 972 2495 1152 2764 1446 2764 
+C 1644 2764 1811 2611 1913 2419 
+C 2028 2204 2105 1920 2105 1680 
+C 2105 1335 1920 1120 1625 1120 
+C 1241 1120 972 1520 972 2111 
+L 972 2130 
+z
+" transform="scale(0.015625)"/>
+      <path id="NimbusRomNo9L-Regu-b3" d="M 102 2547 
+C 140 2566 204 2572 275 2572 
+C 454 2572 512 2476 512 2163 
+L 512 576 
+C 512 211 441 121 115 96 
+L 115 0 
+L 1472 0 
+L 1472 96 
+C 1145 121 1049 198 1049 428 
+L 1049 2227 
+C 1356 2515 1497 2591 1708 2591 
+C 2022 2591 2176 2393 2176 1971 
+L 2176 633 
+C 2176 230 2092 121 1772 96 
+L 1772 0 
+L 3104 0 
+L 3104 96 
+C 2790 128 2713 204 2713 518 
+L 2713 1984 
+C 2713 2585 2432 2944 1958 2944 
+C 1664 2944 1465 2835 1030 2425 
+L 1030 2931 
+L 985 2944 
+C 672 2828 454 2758 102 2655 
+L 102 2547 
+z
+" transform="scale(0.015625)"/>
+     </defs>
+     <use xlink:href="#NimbusRomNo9L-Regu-85" transform="scale(0.996264)"/>
+     <use xlink:href="#NimbusRomNo9L-Regu-ac" transform="translate(71.929985 0) scale(0.996264)"/>
+     <use xlink:href="#NimbusRomNo9L-Regu-aa" transform="translate(121.743185 0) scale(0.996264)"/>
+     <use xlink:href="#NimbusRomNo9L-Regu-b3" transform="translate(165.976754 0) scale(0.996264)"/>
+     <use xlink:href="#NimbusRomNo9L-Regu-b9" transform="translate(215.789955 0) scale(0.996264)"/>
+     <use xlink:href="#NimbusRomNo9L-Regu-97" transform="translate(268.391724 0) scale(0.996264)"/>
+     <use xlink:href="#NimbusRomNo9L-Regu-b9" transform="translate(323.783401 0) scale(0.996264)"/>
+     <use xlink:href="#NimbusRomNo9L-Regu-aa" transform="translate(351.478571 0) scale(0.996264)"/>
+     <use xlink:href="#NimbusRomNo9L-Regu-b5" transform="translate(395.71214 0) scale(0.996264)"/>
+    </g>
+   </g>
+   <g id="text_13">
+    <!-- Agent Step -->
+    <g style="fill: #24323d" transform="translate(298.953677 35.947148) scale(0.076 -0.076)">
+     <use xlink:href="#NimbusRomNo9L-Regu-85" transform="scale(0.996264)"/>
+     <use xlink:href="#NimbusRomNo9L-Regu-ac" transform="translate(71.929985 0) scale(0.996264)"/>
+     <use xlink:href="#NimbusRomNo9L-Regu-aa" transform="translate(121.743185 0) scale(0.996264)"/>
+     <use xlink:href="#NimbusRomNo9L-Regu-b3" transform="translate(165.976754 0) scale(0.996264)"/>
+     <use xlink:href="#NimbusRomNo9L-Regu-b9" transform="translate(215.789955 0) scale(0.996264)"/>
+     <use xlink:href="#NimbusRomNo9L-Regu-97" transform="translate(268.391724 0) scale(0.996264)"/>
+     <use xlink:href="#NimbusRomNo9L-Regu-b9" transform="translate(323.783401 0) scale(0.996264)"/>
+     <use xlink:href="#NimbusRomNo9L-Regu-aa" transform="translate(351.478571 0) scale(0.996264)"/>
+     <use xlink:href="#NimbusRomNo9L-Regu-b5" transform="translate(395.71214 0) scale(0.996264)"/>
+    </g>
+   </g>
+   <g id="patch_8">
+    <path d="M 129.338182 59.04 
+Q 129.338182 52.02 129.338182 45.887539 
+" clip-path="url(#p2c1cec1915)" style="fill: none; stroke: #24323d; stroke-width: 0.85; stroke-linecap: round"/>
+    <path d="M 127.538182 49.187539 
+L 129.338182 45.887539 
+L 131.138182 49.187539 
+z
+" clip-path="url(#p2c1cec1915)" style="fill: #24323d; stroke: #24323d; stroke-width: 0.85; stroke-linecap: round"/>
+   </g>
+   <g id="patch_9">
+    <path d="M 278.574545 59.04 
+Q 278.574545 52.02 278.574545 45.887539 
+" clip-path="url(#p2c1cec1915)" style="fill: none; stroke: #24323d; stroke-width: 0.85; stroke-linecap: round"/>
+    <path d="M 276.774545 49.187539 
+L 278.574545 45.887539 
+L 280.374545 49.187539 
+z
+" clip-path="url(#p2c1cec1915)" style="fill: #24323d; stroke: #24323d; stroke-width: 0.85; stroke-linecap: round"/>
+   </g>
+   <g id="patch_10">
+    <path d="M 427.810909 59.04 
+Q 427.810909 52.02 427.810909 45.887539 
+" clip-path="url(#p2c1cec1915)" style="fill: none; stroke: #24323d; stroke-width: 0.85; stroke-linecap: round"/>
+    <path d="M 426.010909 49.187539 
+L 427.810909 45.887539 
+L 429.610909 49.187539 
+z
+" clip-path="url(#p2c1cec1915)" style="fill: #24323d; stroke: #24323d; stroke-width: 0.85; stroke-linecap: round"/>
+   </g>
+   <g id="patch_11">
+    <path d="M 203.956364 43.92 
+Q 203.956364 50.94 203.956364 57.072461 
+" clip-path="url(#p2c1cec1915)" style="fill: none; stroke: #24323d; stroke-width: 0.85; stroke-linecap: round"/>
+    <path d="M 205.756364 53.772461 
+L 203.956364 57.072461 
+L 202.156364 53.772461 
+z
+" clip-path="url(#p2c1cec1915)" style="fill: #24323d; stroke: #24323d; stroke-width: 0.85; stroke-linecap: round"/>
+   </g>
+   <g id="patch_12">
+    <path d="M 353.192727 43.92 
+Q 353.192727 50.94 353.192727 57.072461 
+" clip-path="url(#p2c1cec1915)" style="fill: none; stroke: #24323d; stroke-width: 0.85; stroke-linecap: round"/>
+    <path d="M 354.992727 53.772461 
+L 353.192727 57.072461 
+L 351.392727 53.772461 
+z
+" clip-path="url(#p2c1cec1915)" style="fill: #24323d; stroke: #24323d; stroke-width: 0.85; stroke-linecap: round"/>
+   </g>
+   <g id="text_14">
+    <!-- $S_{0}$ -->
+    <g style="fill: #24323d" transform="translate(131.642182 53.675193) scale(0.072 -0.072)">
+     <defs>
+      <path id="NimbusRomNo9L-ReguItal-97" d="M 2995 3014 
+L 3251 4288 
+L 3104 4288 
+C 3014 4153 2956 4121 2816 4121 
+C 2739 4121 2668 4140 2521 4191 
+C 2380 4255 2176 4288 1977 4288 
+C 1312 4288 838 3843 838 3210 
+C 838 2861 934 2674 1318 2260 
+C 1376 2202 1459 2112 1568 1989 
+C 1683 1866 1772 1769 1817 1717 
+C 2118 1401 2201 1233 2201 955 
+C 2201 470 1843 96 1376 96 
+C 844 96 441 554 441 1168 
+C 441 1220 448 1272 454 1317 
+L 326 1330 
+L 108 -109 
+L 224 -109 
+C 268 38 339 102 467 102 
+C 537 102 633 76 800 19 
+C 1094 -90 1267 -128 1465 -128 
+C 2201 -128 2758 432 2758 1162 
+C 2758 1582 2611 1834 2035 2422 
+C 1459 3010 1401 3100 1401 3417 
+C 1401 3824 1670 4076 2105 4076 
+C 2342 4076 2540 3992 2675 3837 
+C 2816 3675 2867 3456 2880 3029 
+L 2995 3014 
+z
+" transform="scale(0.015625)"/>
+     </defs>
+     <use xlink:href="#NimbusRomNo9L-ReguItal-97" transform="scale(0.996264)"/>
+     <use xlink:href="#NimbusRomNo9L-Regu-d4" transform="translate(49.8132 -15.050129) scale(0.737241)"/>
+    </g>
+   </g>
+   <g id="text_15">
+    <!-- $S_{1}$ -->
+    <g style="fill: #24323d" transform="translate(280.878545 53.675193) scale(0.072 -0.072)">
+     <use xlink:href="#NimbusRomNo9L-ReguItal-97" transform="scale(0.996264)"/>
+     <use xlink:href="#NimbusRomNo9L-Regu-cb" transform="translate(49.8132 -15.050129) scale(0.737241)"/>
+    </g>
+   </g>
+   <g id="text_16">
+    <!-- $S_{2}$ -->
+    <g style="fill: #24323d" transform="translate(430.114909 53.675193) scale(0.072 -0.072)">
+     <use xlink:href="#NimbusRomNo9L-ReguItal-97" transform="scale(0.996264)"/>
+     <use xlink:href="#NimbusRomNo9L-Regu-cc" transform="translate(49.8132 -15.050129) scale(0.737241)"/>
+    </g>
+   </g>
+   <g id="text_17">
+    <!-- $A_{0}$ -->
+    <g style="fill: #24323d" transform="translate(194.39955 52.595193) scale(0.072 -0.072)">
+     <defs>
+      <path id="NimbusRomNo9L-ReguItal-85" d="M 3609 102 
+C 3244 134 3206 185 3123 647 
+L 2521 4288 
+L 2355 4288 
+L 499 1066 
+C -7 223 -71 153 -327 102 
+L -327 0 
+L 870 0 
+L 870 102 
+C 544 134 492 166 492 324 
+C 492 444 512 501 620 717 
+L 985 1433 
+L 2393 1433 
+L 2521 603 
+C 2528 546 2534 489 2534 438 
+C 2534 197 2444 140 2035 102 
+L 2035 0 
+L 3609 0 
+L 3609 102 
+z
+M 1120 1664 
+L 2080 3345 
+L 2361 1664 
+L 1120 1664 
+z
+" transform="scale(0.015625)"/>
+     </defs>
+     <use xlink:href="#NimbusRomNo9L-ReguItal-85" transform="scale(0.996264)"/>
+     <use xlink:href="#NimbusRomNo9L-Regu-d4" transform="translate(60.871631 -15.050129) scale(0.737241)"/>
+    </g>
+   </g>
+   <g id="text_18">
+    <!-- $A_{1}$ -->
+    <g style="fill: #24323d" transform="translate(343.635913 52.595193) scale(0.072 -0.072)">
+     <use xlink:href="#NimbusRomNo9L-ReguItal-85" transform="scale(0.996264)"/>
+     <use xlink:href="#NimbusRomNo9L-Regu-cb" transform="translate(60.871631 -15.050129) scale(0.737241)"/>
+    </g>
+   </g>
+  </g>
+ </g>
+ <defs>
+  <clipPath id="p2c1cec1915">
+   <rect x="2.88" y="2.88" width="468" height="111.6"/>
+  </clipPath>
+ </defs>
+</svg>

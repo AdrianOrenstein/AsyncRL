@@ -1,61 +1,277 @@
 # Asynchronous Reinforcement Learning
 
-## Getting Started
-
-```bash
-uv sync
-uv run pytest
-```
-
-### Using the AsyncInterface
+## Quickstart
 
 ```python
 import gymnax
 import jax
-import jax.numpy as jnp
-from async_rl import AsyncInterface
+from algs import PPO
+from async_rl import AsyncEnvironment
 
-cartpole, env_config = gymnax.make("CartPole-v1")
-env = AsyncInterface(
-    cartpole,
-    agent_processing_delay_in_ticks=2,
-    environment_step_per_ticks=1,
+agent_rng_key, env_rng_key = jax.random.split(jax.random.key(0))
+acrobot, env_config = gymnax.make("Acrobot-v1")
+acrobot_noop_action = 1  # apply no torque
+
+env = AsyncEnvironment(
+    acrobot,
+    env_config=env_config,
+    rng_key=env_rng_key,
+    default_action=acrobot_noop_action,  # default is None: the action used when the environment steps and the agent dropped communication
+    ticks_per_step=1,  # default is 1: ticks between environment steps
+    step_duration=1,  # default is 1: ticks the environment spends stepping
 )
+obs, env_state = env.reset()
+agent = PPO.init(config, action_dim, obs.shape, agent_rng_key)
 
-reset_key, step_key = jax.random.split(jax.random.key(0))
-obs, interface_state = env.reset(reset_key, env_config)
-obs, interface_state, reward, done, info = env.step(step_key, interface_state, jnp.int32(0), env_config)
+for _ in range(10):
+    agent, action, metrics = agent.step(obs)
+    obs, env_state, reward, done, info = env.step(env_state, action, dt=2)
 ```
 
-### Vectorising over experiments (delays and seeds)
+Some environments do not have a `no-op` action, such as cartpole, which only permits moving the cart left or right.
+In this instance, the default action can be set to repeat the last action `default_action='repeat_last'`.
+However, algorithms taken off-the-shelf from the synchronous setting are not designed to handle unresponsive dropped communication gracefully.
+If `default_action` is `None`, then `dt` must stay at `1`, and passing `dt > 1` raises an exception because the environment has no fallback action for missed steps.
 
+```python
+cartpole, env_config = gymnax.make("CartPole-v1")
+env = AsyncEnvironment(
+    cartpole,
+    env_config=env_config,
+    rng_key=env_rng_key,
+    default_action="repeat_last",  # repeat the last action received from the agent to maintain compatibility
+    ticks_per_step=1,
+    step_duration=1,
+)
+```
+
+![AsyncEnvironment parameters](imgs/async_env_kwargs.svg)
+
+## Sweeping speed ratios
+
+To study how an algorithm performs under different settings, pair `ticks_per_step=A` on the environment with `dt=E` ticks per agent step in the loop.
+This pairing expresses any rational speed ratio `A:E`, evaluating fast agents down to slow agents.
+
+```python
+# Sweep ratios of [A, E] using ticks_per_step=A and dt=E
+for A, E in [(8, 1), (4, 1), (2, 1), (1, 1), (1, 2), (1, 4), (1, 8)]:
+    env = AsyncEnvironment(
+        cartpole,
+        env_config=env_config,
+        rng_key=env_rng_key,
+        ticks_per_step=A,
+        default_action="repeat_last",
+    )
+    obs, env_state = env.reset()
+    # Each agent step advances the environment by dt=E ticks
+    obs, env_state, reward, done, info = env.step(env_state, action, dt=E)
+```
+
+For example, sweeping PPO across speed ratios on CartPole shows strong performance when the agent keeps pace with the environment and sharp degradation in performance once the environment outpaces the agent.
+In this regime, experiments should wrap the environment with a logger first, then with the AsyncEnvironment wrapper, so that logging returns are accurate to what the environment measures.
+
+![PPO speed ratio sweep](imgs/update_observing_ppo.svg)
+
+# Introduction to the Asynchronous Setting
+
+Wrapping an environment with `AsyncEnvironment` will, by default, replicate the results of the synchronous setting.
 ```python
 import gymnax
 import jax
-import jax.numpy as jnp
-from async_rl import AsyncInterface
+from algs import PPO
+from async_rl import AsyncEnvironment
 
+# Make rng keys
+agent_rng_key, env_rng_key = jax.random.split(jax.random.key(0))
 cartpole, env_config = gymnax.make("CartPole-v1")
 
+# Environment is wrapped in AsyncEnvironment
+env = AsyncEnvironment(cartpole, env_config=env_config, rng_key=env_rng_key)
+obs, env_state = env.reset()
 
-def rollout(delay: jax.Array, seed: jax.Array, num_steps: int = 100) -> jax.Array:
-    env = AsyncInterface(cartpole, agent_processing_delay_in_ticks=delay)
-    reset_key, step_key = jax.random.split(jax.random.key(seed))
-    _, interface_state = env.reset(reset_key, env_config)
+# Our agent
+agent = PPO.init(config, action_dim, obs.shape, agent_rng_key)
 
-    def step_once(interface_state, key):
-        act_key, env_key = jax.random.split(key)
-        action = jax.random.randint(act_key, (), 0, 2, dtype=jnp.int32)
-        _, interface_state, _, _, info = env.step(env_key, interface_state, action, env_config)
-        return interface_state, info["undiscounted_reward"]
+for time_step in range(10):
+    # Observe and act
+    agent, action, metrics = agent.step(obs)
 
-    _, rewards = jax.lax.scan(step_once, interface_state, jax.random.split(step_key, num_steps))
-    return rewards.sum()
-
-
-delays = jnp.array([0, 1, 2, 4, 8], dtype=jnp.int32)
-seeds = jnp.arange(32, dtype=jnp.int32)
-
-sweep = jax.jit(jax.vmap(jax.vmap(rollout, in_axes=(None, 0)), in_axes=(0, None)))
-total_rewards = sweep(delays, seeds)  # shape: (5, 32)
+    # Environment steps with latest action, returning the result
+    obs, env_state, reward, done, info = env.step(env_state, action)
 ```
+
+The way our agents usually interact with an environment looks like the following.
+
+![Synchronous agent-environment loop](imgs/sync_agent_step.svg)
+
+## The agent and environment could take time to process
+
+The agent takes time to process an observation and select an action.
+The environment can also take time to process.
+Dividing each step into smaller units of time, called *ticks*, isolates the moments where the agent and environment communicate.
+
+```python
+env_kwargs = dict(env_config=env_config, rng_key=env_rng_key)
+env = AsyncEnvironment(
+    cartpole,
+    **env_kwargs,
+    ticks_per_step=2,
+    step_duration=1,
+)
+obs, env_state = env.reset()
+info = {"new_observation": True}
+
+for tick in range(20):
+    # Observe and act only when a new observation arrives on the tick
+    if info["new_observation"]:
+        agent, action, metrics = agent.step(obs)
+
+    # Environment advances by 1 tick
+    obs, env_state, reward, done, info = env.step(env_state, action)
+```
+
+![Asynchronous agent-environment loop](imgs/async_agent_step.svg)
+
+## The agent could update instead of waiting
+
+Ticks can also help us describe ways that algorithms could interleave communication and computation.
+In the figure above, the agent waits 1 tick while the environment steps.
+Instead of waiting for the environment to respond, the agent could update asynchronously from the environment step.
+
+```python
+prev_obs = None
+
+for tick in range(20):
+    if info["new_observation"]:
+        # Observe and act only when a new observation arrives on the tick
+        agent, action, metrics = agent.step(obs)
+    elif prev_obs is not None:
+        # Update once a full transition exists
+        agent, metrics = agent.update(prev_obs, prev_action, reward, obs, done)
+
+    # Environment advances by 1 tick
+    next_obs, env_state, reward, done, info = env.step(env_state, action)
+    if info["new_observation"]:
+        prev_obs, prev_action, obs = obs, action, next_obs
+```
+
+![Asynchronous agent-environment loop non-blocking update](imgs/async_agent_step_update.svg)
+
+## When the agent slows down
+
+Notice, that the agent only updated when it had a tuple of experience. 
+But normally, algorithms in deep RL require many tuples of experience, creating what is called a "batched update", and takes much more time to process.
+If the agent's update takes 4 ticks, then the environment continues stepping.
+We use the `dt` kwarg in `env.step(..., dt=6)` to set the time the agent takes to compute its action.
+
+```python
+dt = 0
+
+for _ in range(10):
+    # Observe and act
+    agent, action, metrics = agent.step(obs)
+    dt += 2
+
+    # Environment advances by dt ticks, then reset dt
+    next_obs, env_state, reward, done, info = env.step(env_state, action, dt=dt)
+    dt = 0
+
+    # Run a slower update that adds ticks to the next environment step
+    agent, metrics = agent.update(obs, action, reward, next_obs, done)
+    dt += 4
+    obs = next_obs
+```
+
+![Asynchronous loop with a slower update](imgs/async_agent_slow_update.svg)
+
+As we can see, the environment continued stepping, so what did the environment step with? 
+In reinforcement learning, normally we would not like to make assumptions about what an environment will afford an agent, as this undermines the goal of developing general-purpose algorithms. 
+However, to show a failure case in all off-the-shelf algorithms, we use `repeat_last` when there is no no-op action, or use the no-op action when available.
+It is not immediately clear which is preferable, as when the agent is sometimes slow, repeating actions can cause the agent to move much further than expected.
+However, if repeating the action is sensible, we offer this as a convenience:
+
+```python
+# Valid: synchronous by default, so agent and environment stay in sync
+env = AsyncEnvironment(cartpole)
+
+# Valid for single-tick stepping, but dt > 1 raises ValueError without default_action
+env = AsyncEnvironment(cartpole, ticks_per_step=2, step_duration=1)
+env.step(env_state, action, dt=2)  # Raises ValueError
+
+# Valid: step with an explicit no-op action (Acrobot-v1 action 1 applies no torque)
+env = AsyncEnvironment(acrobot, ticks_per_step=2, step_duration=1, default_action=1)
+
+# Valid: store and replay the last action from the agent
+env = AsyncEnvironment(cartpole, ticks_per_step=2, step_duration=1, default_action="repeat_last")
+```
+
+To shed light on what happens during the update, we can use the `Timeline` helper to visualise active processes and record the tick each object is created.
+
+```python
+from async_rl import Timeline
+
+env = Timeline(env)
+mode, ticks_left = "agent_step", 1
+obs_tick, action_tick, update_tick = 0, None, None
+
+for tick in range(8):
+    # Run the active mode, record object creation ticks, and pick the next mode
+    match mode:
+        case "agent_step":
+            agent, action, metrics = agent.step(obs)
+            action_tick = tick + 1
+            next_mode, ticks_left = "update", 3
+        case "update":
+            ticks_left -= 1
+            if ticks_left == 0:
+                agent, metrics = agent.update(prev_obs, action, reward, obs, done)
+                update_tick = tick + 1
+            next_mode = "agent_step" if ticks_left == 0 else "update"
+
+    # Record active processes and creation ticks, then advance the environment by 1 tick
+    env.timeline_record({k: mode == k for k in ["agent_step", "update"]})
+    prev_obs = obs
+    obs, env_state, reward, done, info = env.step(env_state, action)
+    if info["new_observation"]:
+        obs_tick = tick + 1
+    mode = next_mode
+
+env.plot("imgs/timeline_slow_update.svg")
+```
+
+![Timeline of slow update](imgs/timeline_slow_update.svg)
+
+When updates run concurrently with acting, `Timeline` can also track parameter versions alongside active processes.
+Enabling `show_theta=True` records which parameter version each policy process uses and marks the tick when updated weights take effect.
+
+```python
+env = Timeline(env)
+update_ticks, weights_tick = 0, 0
+
+for tick in range(8):
+    # start processes
+    if info["new_observation"]:
+        agent, action, metrics = agent.step(obs)
+    if buffer_size == batch_size and update_ticks == 0:
+        update_ticks = 3
+
+    # record
+    env.timeline_record(
+        {"agent_step": info["new_observation"], "update": update_ticks > 0},
+        weights={"agent_step": weights_tick},
+    )
+
+    # consume tick
+    if update_ticks == 1:
+        agent, metrics = agent.update(prev_obs, action, reward, obs, done)
+        weights_tick = tick + 1
+    update_ticks = max(0, update_ticks - 1)
+
+    # step
+    obs, env_state, reward, done, info = env.step(env_state, action)
+
+env.plot("imgs/timeline_concurrent_update.svg")
+```
+
+![Active processes with a concurrent update](imgs/timeline_concurrent_update.svg)
+
