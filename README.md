@@ -254,7 +254,7 @@ for tick in range(8):
     # start processes
     if info["new_observation"]:
         agent, action, metrics = agent.step(obs)
-    if len(buffer) == batch_size and update_ticks == 0:
+    if len(buffer) >= batch_size and update_ticks == 0:
         batch, buffer = buffer, []
         update_ticks = 3
 
@@ -280,5 +280,3 @@ env.plot("imgs/timeline_concurrent_update.svg")
 ```
 
 <img src="imgs/timeline_concurrent_update.svg" alt="Active processes with a concurrent update" width="100%">
-
-TODO: we didn't make the buffer accurate, so we can talk about that next. 
