@@ -229,10 +229,7 @@ for tick in range(8):
             next_mode = "agent_step" if ticks_left == 0 else "update"
 
     # Record active processes and creation ticks, then advance the environment by 1 tick
-    env.timeline_record(
-        {"agent_step": mode == "agent_step", "update": mode == "update"},
-        created_at={"obs": obs_tick, "action": action_tick, "update": update_tick},
-    )
+    env.timeline_record({k: mode == k for k in ["agent_step", "update"]})
     prev_obs = obs
     obs, env_state, reward, done, info = env.step(env_state, action)
     if info["new_observation"]:
@@ -243,3 +240,38 @@ env.plot("imgs/timeline_slow_update.svg")
 ```
 
 ![Timeline of slow update](imgs/timeline_slow_update.svg)
+
+When updates run concurrently with acting, `Timeline` can also track parameter versions alongside active processes.
+Enabling `show_theta=True` records which parameter version each policy process uses and marks the tick when updated weights take effect.
+
+```python
+env = Timeline(env)
+update_ticks, weights_tick = 0, 0
+
+for tick in range(8):
+    # start processes
+    if info["new_observation"]:
+        agent, action, metrics = agent.step(obs)
+    if buffer_size == batch_size and update_ticks == 0:
+        update_ticks = 3
+
+    # record
+    env.timeline_record(
+        {"agent_step": info["new_observation"], "update": update_ticks > 0},
+        weights={"agent_step": weights_tick},
+    )
+
+    # consume tick
+    if update_ticks == 1:
+        agent, metrics = agent.update(prev_obs, action, reward, obs, done)
+        weights_tick = tick + 1
+    update_ticks = max(0, update_ticks - 1)
+
+    # step
+    obs, env_state, reward, done, info = env.step(env_state, action)
+
+env.plot("imgs/timeline_concurrent_update.svg")
+```
+
+![Active processes with a concurrent update](imgs/timeline_concurrent_update.svg)
+
