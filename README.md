@@ -18,14 +18,14 @@ env = AsyncEnvironment(
     rng_key=env_rng_key,
     default_action=acrobot_noop_action,  # default is None: the action used when the environment steps and the agent dropped communication
     ticks_per_step=1,  # default is 1: ticks between environment steps
-    step_duration=1,  # default is 1: ticks the environment spends stepping
+    step_duration=0,  # default is 0: ticks the environment spends stepping
 )
-obs, env_state = env.reset()
+obs, env = env.reset()
 agent = PPO.init(config, action_dim, obs.shape, agent_rng_key)
 
 for _ in range(10):
     agent, action, metrics = agent.step(obs)
-    obs, env_state, reward, done, info = env.step(env_state, action, dt=2)
+    obs, env, reward, done, info = env.step(action, dt=2)
 ```
 
 Some environments do not have a `no-op` action, such as cartpole, which only permits moving the cart left or right.
@@ -41,7 +41,7 @@ env = AsyncEnvironment(
     rng_key=env_rng_key,
     default_action="repeat_last",  # repeat the last action received from the agent to maintain compatibility
     ticks_per_step=1,
-    step_duration=1,
+    step_duration=0,
 )
 ```
 
@@ -60,11 +60,11 @@ for A, E in [(8, 1), (4, 1), (2, 1), (1, 1), (1, 2), (1, 4), (1, 8)]:
         env_config=env_config,
         rng_key=env_rng_key,
         ticks_per_step=A,
-        default_action="repeat_last",
+        default_action=0,
     )
-    obs, env_state = env.reset()
+    obs, env = env.reset()
     # Each agent step advances the environment by dt=E ticks
-    obs, env_state, reward, done, info = env.step(env_state, action, dt=E)
+    obs, env, reward, done, info = env.step(action, dt=E)
 ```
 
 For example, sweeping PPO across speed ratios on CartPole shows strong performance when the agent keeps pace with the environment and sharp degradation in performance once the environment outpaces the agent.
@@ -87,7 +87,7 @@ cartpole, env_config = gymnax.make("CartPole-v1")
 
 # Environment is wrapped in AsyncEnvironment
 env = AsyncEnvironment(cartpole, env_config=env_config, rng_key=env_rng_key)
-obs, env_state = env.reset()
+obs, env = env.reset()
 
 # Our agent
 agent = PPO.init(config, action_dim, obs.shape, agent_rng_key)
@@ -97,7 +97,7 @@ for time_step in range(10):
     agent, action, metrics = agent.step(obs)
 
     # Environment steps with latest action, returning the result
-    obs, env_state, reward, done, info = env.step(env_state, action)
+    obs, env, reward, done, info = env.step(action)
 ```
 
 The way our agents usually interact with an environment looks like the following.
@@ -118,16 +118,16 @@ env = AsyncEnvironment(
     ticks_per_step=2,
     step_duration=1,
 )
-obs, env_state = env.reset()
-info = {"new_observation": True}
+obs, env = env.reset()
+info = {"obs_ready": True}
 
 for tick in range(20):
     # Observe and act only when a new observation arrives on the tick
-    if info["new_observation"]:
+    if info["obs_ready"]:
         agent, action, metrics = agent.step(obs)
 
     # Environment advances by 1 tick
-    obs, env_state, reward, done, info = env.step(env_state, action)
+    obs, env, reward, done, info = env.step(action)
 ```
 
 <img src="imgs/async_agent_step.svg" alt="Asynchronous agent-environment loop" width="100%">
@@ -142,7 +142,7 @@ Instead of waiting for the environment to respond, the agent could update asynch
 prev_obs = None
 
 for tick in range(20):
-    if info["new_observation"]:
+    if info["obs_ready"]:
         # Observe and act only when a new observation arrives on the tick
         agent, action, metrics = agent.step(obs)
     elif prev_obs is not None:
@@ -150,8 +150,8 @@ for tick in range(20):
         agent, metrics = agent.update(prev_obs, prev_action, reward, obs, done)
 
     # Environment advances by 1 tick
-    next_obs, env_state, reward, done, info = env.step(env_state, action)
-    if info["new_observation"]:
+    next_obs, env, reward, done, info = env.step(action)
+    if info["obs_ready"]:
         prev_obs, prev_action, obs = obs, action, next_obs
 ```
 
@@ -173,7 +173,7 @@ for _ in range(10):
     dt += 2
 
     # Environment advances by dt ticks, then reset dt
-    next_obs, env_state, reward, done, info = env.step(env_state, action, dt=dt)
+    next_obs, env, reward, done, info = env.step(action, dt=dt)
     dt = 0
 
     # Run a slower update that adds ticks to the next environment step
@@ -195,8 +195,9 @@ However, if repeating the action is sensible, we offer this as a convenience:
 env = AsyncEnvironment(cartpole)
 
 # Valid for single-tick stepping, but dt > 1 raises ValueError without default_action
-env = AsyncEnvironment(cartpole, ticks_per_step=2, step_duration=1)
-env.step(env_state, action, dt=2)  # Raises ValueError
+env = AsyncEnvironment(cartpole, rng_key=env_rng_key, ticks_per_step=2, step_duration=1)
+_, env = env.reset()
+env.step(action, dt=2)  # Raises ValueError
 
 # Valid: step with an explicit no-op action (Acrobot-v1 action 1 applies no torque)
 env = AsyncEnvironment(acrobot, ticks_per_step=2, step_duration=1, default_action=1)
@@ -232,8 +233,8 @@ for tick in range(8):
     # Record active processes and creation ticks, then advance the environment by 1 tick
     env.timeline_record({k: mode == k for k in ["agent_step", "update"]})
     prev_obs = obs
-    obs, env_state, reward, done, info = env.step(env_state, action)
-    if info["new_observation"]:
+    obs, env, reward, done, info = env.step(action)
+    if info["obs_ready"]:
         obs_tick = tick + 1
     mode = next_mode
 
@@ -252,7 +253,7 @@ buffer = []
 
 for tick in range(8):
     # start processes
-    if info["new_observation"]:
+    if info["obs_ready"]:
         agent, action, metrics = agent.step(obs)
     if len(buffer) >= batch_size and update_ticks == 0:
         batch, buffer = buffer, []
@@ -260,7 +261,7 @@ for tick in range(8):
 
     # record
     env.timeline_record(
-        {"agent_step": info["new_observation"], "update": update_ticks > 0},
+        {"agent_step": info["obs_ready"], "update": update_ticks > 0},
         weights={"agent_step": weights_tick},
     )
 
@@ -272,8 +273,8 @@ for tick in range(8):
 
     # step
     prev_obs = obs
-    obs, env_state, reward, done, info = env.step(env_state, action)
-    if info["new_observation"]:
+    obs, env, reward, done, info = env.step(action)
+    if info["obs_ready"]:
         buffer.append((prev_obs, action, reward, obs, done))
 
 env.plot("imgs/timeline_concurrent_update.svg")

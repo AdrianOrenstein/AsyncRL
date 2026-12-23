@@ -1,5 +1,5 @@
-"""Pure-JAX asynchronous interface for Gymnax environments."""
+"""Pure-JAX asynchronous wrapper for Gymnax environments."""
 
-from async_rl.async_interface import AsyncInterface, AsyncInterfaceState
+from async_rl.async_environment import AsyncEnvironment
 
-__all__ = ["AsyncInterface", "AsyncInterfaceState"]
+__all__ = ["AsyncEnvironment"]
