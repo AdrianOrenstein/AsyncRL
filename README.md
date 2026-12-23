@@ -248,12 +248,14 @@ In the loop below, the agent acts on each new observation while a simulated back
 ```python
 env = Timeline(env)
 update_ticks, weights_tick = 0, 0
+buffer = []
 
 for tick in range(8):
     # start processes
     if info["new_observation"]:
         agent, action, metrics = agent.step(obs)
-    if buffer_size == batch_size and update_ticks == 0:
+    if len(buffer) == batch_size and update_ticks == 0:
+        batch, buffer = buffer, []
         update_ticks = 3
 
     # record
@@ -264,15 +266,19 @@ for tick in range(8):
 
     # consume tick
     if update_ticks == 1:
-        agent, metrics = agent.update(prev_obs, action, reward, obs, done)
+        agent, metrics = agent.update(batch)
         weights_tick = tick + 1
     update_ticks = max(0, update_ticks - 1)
 
     # step
+    prev_obs = obs
     obs, env_state, reward, done, info = env.step(env_state, action)
+    if info["new_observation"]:
+        buffer.append((prev_obs, action, reward, obs, done))
 
 env.plot("imgs/timeline_concurrent_update.svg")
 ```
 
 <img src="imgs/timeline_concurrent_update.svg" alt="Active processes with a concurrent update" width="100%">
 
+TODO: we didn't make the buffer accurate, so we can talk about that next. 
