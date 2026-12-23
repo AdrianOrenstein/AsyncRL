@@ -45,7 +45,7 @@ env = AsyncEnvironment(
 )
 ```
 
-![AsyncEnvironment parameters](imgs/async_env_kwargs.svg)
+<img src="imgs/async_env_kwargs.svg" alt="AsyncEnvironment parameters" width="100%">
 
 ## Sweeping speed ratios
 
@@ -70,7 +70,7 @@ for A, E in [(8, 1), (4, 1), (2, 1), (1, 1), (1, 2), (1, 4), (1, 8)]:
 For example, sweeping PPO across speed ratios on CartPole shows strong performance when the agent keeps pace with the environment and sharp degradation in performance once the environment outpaces the agent.
 In this regime, experiments should wrap the environment with a logger first, then with the AsyncEnvironment wrapper, so that logging returns are accurate to what the environment measures.
 
-![PPO speed ratio sweep](imgs/update_observing_ppo.svg)
+<img src="imgs/update_observing_ppo.svg" alt="PPO speed ratio sweep" width="100%">
 
 # Introduction to the Asynchronous Setting
 
@@ -102,7 +102,7 @@ for time_step in range(10):
 
 The way our agents usually interact with an environment looks like the following.
 
-![Synchronous agent-environment loop](imgs/sync_agent_step.svg)
+<img src="imgs/sync_agent_step.svg" alt="Synchronous agent-environment loop" width="100%">
 
 ## The agent and environment could take time to process
 
@@ -130,7 +130,7 @@ for tick in range(20):
     obs, env_state, reward, done, info = env.step(env_state, action)
 ```
 
-![Asynchronous agent-environment loop](imgs/async_agent_step.svg)
+<img src="imgs/async_agent_step.svg" alt="Asynchronous agent-environment loop" width="100%">
 
 ## The agent could update instead of waiting
 
@@ -155,7 +155,7 @@ for tick in range(20):
         prev_obs, prev_action, obs = obs, action, next_obs
 ```
 
-![Asynchronous agent-environment loop non-blocking update](imgs/async_agent_step_update.svg)
+<img src="imgs/async_agent_step_update.svg" alt="Asynchronous agent-environment loop non-blocking update" width="100%">
 
 ## When the agent slows down
 
@@ -182,7 +182,7 @@ for _ in range(10):
     obs = next_obs
 ```
 
-![Asynchronous loop with a slower update](imgs/async_agent_slow_update.svg)
+<img src="imgs/async_agent_slow_update.svg" alt="Asynchronous loop with a slower update" width="100%">
 
 As we can see, the environment continued stepping, so what did the environment step with? 
 In reinforcement learning, normally we would not like to make assumptions about what an environment will afford an agent, as this undermines the goal of developing general-purpose algorithms. 
@@ -205,7 +205,8 @@ env = AsyncEnvironment(acrobot, ticks_per_step=2, step_duration=1, default_actio
 env = AsyncEnvironment(cartpole, ticks_per_step=2, step_duration=1, default_action="repeat_last")
 ```
 
-To shed light on what happens during the update, we can use the `Timeline` helper to visualise active processes and record the tick each object is created.
+To define how the agent behaves during a slow update, we step tick by tick and explicitly schedule each operation.
+Wrapping the environment with `Timeline` lets us visualise when each operation runs across ticks.
 
 ```python
 from async_rl import Timeline
@@ -239,10 +240,10 @@ for tick in range(8):
 env.plot("imgs/timeline_slow_update.svg")
 ```
 
-![Timeline of slow update](imgs/timeline_slow_update.svg)
+<img src="imgs/timeline_slow_update.svg" alt="Timeline of slow update" width="100%">
 
-When updates run concurrently with acting, `Timeline` can also track parameter versions alongside active processes.
-Enabling `show_theta=True` records which parameter version each policy process uses and marks the tick when updated weights take effect.
+Stepping tick by tick also lets us design an algorithm that behaves as if acting and updating run concurrently, rather than blocking on each update.
+In the loop below, the agent acts on each new observation while a simulated background update finishes, and `Timeline` records the tick when the new weights take effect.
 
 ```python
 env = Timeline(env)
@@ -273,5 +274,5 @@ for tick in range(8):
 env.plot("imgs/timeline_concurrent_update.svg")
 ```
 
-![Active processes with a concurrent update](imgs/timeline_concurrent_update.svg)
+<img src="imgs/timeline_concurrent_update.svg" alt="Active processes with a concurrent update" width="100%">
 
