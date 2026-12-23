@@ -39,7 +39,7 @@ class AsyncEnvironment:
         last_transition: Any
         last_action: Any
         last_action_time: jax.Array
-        active_step_action: Any
+        in_progress_action: Any
 
     _buffer: _EpisodeBuffer | None = struct.field(default=None, repr=False)
 
@@ -112,7 +112,7 @@ class AsyncEnvironment:
             last_transition=initial_transition,
             last_action=zero_action,
             last_action_time=jnp.int32(-1),
-            active_step_action=zero_action,
+            in_progress_action=zero_action,
         )
         return observation, self.replace(rng_key=next_rng_key, _buffer=episode_buffer)
 
@@ -140,54 +140,56 @@ class AsyncEnvironment:
         )
         resolved_default_action = self._resolve_default_action(buffer, chosen_action)
 
-        def _action_for_step(step_k: jax.Array) -> jax.Array:
-            # Select the action sent on or before step_k starts at tick (step_k * ticks_per_step - step_duration).
-            step_start = step_k * ticks_per_step - step_duration
+        def _action_for_step(env_step_number: jax.Array) -> jax.Array:
+            # Select the action sent on or before env_step_number begins at step_begin_tick.
+            step_begin_tick = env_step_number * ticks_per_step - step_duration
             has_recent_action = (
                 (buffer.last_action_time >= jnp.int32(0))
-                & (buffer.last_action_time > step_start - ticks_per_step)
-                & (buffer.last_action_time <= step_start)
+                & (buffer.last_action_time > step_begin_tick - ticks_per_step)
+                & (buffer.last_action_time <= step_begin_tick)
             )
             prior_or_default = jnp.where(has_recent_action, buffer.last_action, resolved_default_action)
             selected_action = (
                 prior_or_default
                 if action_is_none
-                else jnp.where(step_start == new_time, chosen_action, prior_or_default)
+                else jnp.where(step_begin_tick == new_time, chosen_action, prior_or_default)
             )
-            return jnp.where(step_start < old_time, buffer.active_step_action, selected_action)
+            return jnp.where(step_begin_tick < old_time, buffer.in_progress_action, selected_action)
 
-        # Step the wrapped environment for each completed step in [start_k, end_k], stopping on done.
-        start_k = old_time // ticks_per_step + jnp.int32(1)
-        end_k = new_time // ticks_per_step
+        # Step the wrapped environment for each completed step in [first_completed_step, last_completed_step].
+        first_completed_step = old_time // ticks_per_step + jnp.int32(1)
+        last_completed_step = new_time // ticks_per_step
 
         def _step_while_active(carry: tuple[jax.Array, jax.Array, jax.Array, Any, Any]):
-            step_k, _, current_rng_key, current_env_state, _ = carry
+            env_step_number, _, current_rng_key, current_env_state, _ = carry
             next_rng_key, inner_rng_key = jax.random.split(current_rng_key)
             observation, next_env_state, reward, done, env_info = self.env.step(
-                inner_rng_key, current_env_state, _action_for_step(step_k), self.env_config
+                inner_rng_key, current_env_state, _action_for_step(env_step_number), self.env_config
             )
             return (
-                step_k + jnp.int32(1),
+                env_step_number + jnp.int32(1),
                 jnp.bool_(done),
                 next_rng_key,
                 next_env_state,
                 (observation, reward, done, env_info),
             )
 
-        next_k, episode_ended, next_rng_key, next_env_state, transition = jax.lax.while_loop(
-            lambda carry: (carry[0] <= end_k) & (~carry[1]),
+        next_step_number, episode_ended, next_rng_key, next_env_state, transition = jax.lax.while_loop(
+            lambda carry: (carry[0] <= last_completed_step) & (~carry[1]),
             _step_while_active,
-            (start_k, jnp.bool_(False), self.rng_key, buffer.environment_state, buffer.last_transition),
+            (first_completed_step, jnp.bool_(False), self.rng_key, buffer.environment_state, buffer.last_transition),
         )
 
-        # Stop advancing time if done, and record the action for any wrapped step already in progress.
-        final_time = jnp.where(episode_ended, (next_k - jnp.int32(1)) * ticks_per_step, new_time)
-        upcoming_k = final_time // ticks_per_step + jnp.int32(1)
-        upcoming_start = upcoming_k * ticks_per_step - step_duration
-        next_active_step_action = jnp.where(
-            (old_time <= upcoming_start) & (upcoming_start < final_time),
-            _action_for_step(upcoming_k),
-            buffer.active_step_action,
+        # Stop advancing time if done, and record the action for any wrapped step now in progress.
+        completed_steps = next_step_number - jnp.int32(1)
+        final_time = jnp.where(episode_ended, completed_steps * ticks_per_step, new_time)
+        in_progress_step = final_time // ticks_per_step + jnp.int32(1)
+        in_progress_begin_tick = in_progress_step * ticks_per_step - step_duration
+        began_during_dt = (old_time <= in_progress_begin_tick) & (in_progress_begin_tick < final_time)
+        in_progress_action = jnp.where(
+            began_during_dt,
+            _action_for_step(in_progress_step),
+            buffer.in_progress_action,
         )
 
         # Update the episode buffer and compute obs_ready and act_ready.
@@ -198,9 +200,9 @@ class AsyncEnvironment:
             last_transition=transition,
             last_action=buffer.last_action if action_is_none else chosen_action,
             last_action_time=buffer.last_action_time if action_is_none else final_time,
-            active_step_action=next_active_step_action,
+            in_progress_action=in_progress_action,
         )
-        obs_ready = next_k > start_k
+        obs_ready = next_step_number > first_completed_step
         act_ready = ((final_time + jnp.int32(1) + step_duration) % ticks_per_step) == jnp.int32(0)
         return (
             observation,
@@ -221,18 +223,20 @@ class AsyncEnvironment:
             return buffer
 
         # Outside JAX tracing, reject missed environment steps when default_action cannot supply an action.
-        old_t, step_dt = int(buffer.time), int(dt)
-        end_start = old_t + step_dt if action_is_none else old_t + step_dt - 1
+        old_time, step_dt = int(buffer.time), int(dt)
+        latest_uncommanded_tick = old_time + step_dt if action_is_none else old_time + step_dt - 1
         ticks_per_step, step_duration = int(self.ticks_per_step), int(self.step_duration)
-        k_min = max(1, (old_t + step_duration + ticks_per_step - 1) // ticks_per_step)
-        k_max = (end_start + step_duration) // ticks_per_step
-        first_start = k_min * ticks_per_step - step_duration
-        last_arr = int(buffer.last_action_time)
-        has_action = last_arr >= 0 and (first_start - ticks_per_step) < last_arr <= first_start
-        if k_max > k_min or (k_max == k_min and not has_action):
+        first_began_step = max(1, (old_time + step_duration + ticks_per_step - 1) // ticks_per_step)
+        last_began_step = (latest_uncommanded_tick + step_duration) // ticks_per_step
+        first_begin_tick = first_began_step * ticks_per_step - step_duration
+        last_action_time = int(buffer.last_action_time)
+        has_action = (
+            last_action_time >= 0 and (first_begin_tick - ticks_per_step) < last_action_time <= first_begin_tick
+        )
+        if last_began_step > first_began_step or (last_began_step == first_began_step and not has_action):
             if self.default_action is None:
-                raise ValueError("default_action must be set when an environment step starts before action arrives.")
-            if self.default_action == "repeat_last" and last_arr < 0:
+                raise ValueError("default_action must be set when an environment step begins before action arrives.")
+            if self.default_action == "repeat_last" and last_action_time < 0:
                 raise ValueError("repeat_last cannot step before the first agent action arrives.")
         return buffer
 

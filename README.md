@@ -60,8 +60,7 @@ for A, E in [(8, 1), (4, 1), (2, 1), (1, 1), (1, 2), (1, 4), (1, 8)]:
         env_config=env_config,
         rng_key=env_rng_key,
         ticks_per_step=A,
-        default_action="repeat_last",
-        initial_action=0,
+        default_action=0,
     )
     obs, env = env.reset()
     # Each agent step advances the environment by dt=E ticks
