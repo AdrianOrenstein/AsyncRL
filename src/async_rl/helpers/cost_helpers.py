@@ -72,7 +72,6 @@ def estimate_annotation_ticks(
 def estimate_ticks(
     agent: Any,
     sample_observation: Any,
-    rng: jax.Array,
     metric: Literal["kernels", "bytes", "flops"] = "kernels",
 ) -> Any:
     """Compile each agent method individually outside jit and store relative integer ticks on agent.timers."""
@@ -80,16 +79,16 @@ def estimate_ticks(
     from interfaces import TimedMethod
 
     if hasattr(agent, "_tick_pricing_calls"):
-        named_calls = agent._tick_pricing_calls(sample_observation, rng)
+        named_calls = agent._tick_pricing_calls(sample_observation)
     else:
         next_agent, sample_agent_state = agent.perceive(sample_observation)
         agent_class = type(agent)
         named_calls = {
             "perceive": (agent_class.perceive, (agent, sample_observation)),
-            "learn": (agent_class.learn, (next_agent, sample_agent_state, sample_observation, rng)),
-            "background_plan": (agent_class.background_plan, (next_agent, rng)),
-            "decision_time_plan": (agent_class.decision_time_plan, (next_agent, sample_agent_state, rng)),
-            "act": (agent_class.act, (next_agent, sample_agent_state, rng)),
+            "learn": (agent_class.learn, (next_agent, sample_agent_state, sample_observation)),
+            "background_plan": (agent_class.background_plan, (next_agent,)),
+            "decision_time_plan": (agent_class.decision_time_plan, (next_agent, sample_agent_state)),
+            "act": (agent_class.act, (next_agent, sample_agent_state)),
         }
     relative_ticks, _ = estimate_annotation_ticks(named_calls, metric=metric)
     if agent.timers:

@@ -4,6 +4,7 @@ import itertools
 import json
 import math
 import os
+import shutil
 import signal
 import time
 import warnings
@@ -18,14 +19,15 @@ import jax.numpy as jnp
 import numpy as np
 import tyro
 from algs.agent_designs import ObserveUpdate, SemiMDP, SingleThreaded, accumulate_discounted_reward
-from algs.ppo import NetworkConfig, PPOBase, PPOConfig, default_float
+from algs.ppo import PPO, ObserveUpdatePPO, SemiMDPPPO
 from algs.qrc import QRCBase, QRCConfig
 from algs.stream_spr import QRCSPRBase, StreamQSPRBase, StreamSPRConfig
 from algs.treeqn import TreeQNBase, TreeQNConfig
-from async_rl import AsyncEnvironment, AsyncEnvironmentState
+from async_rl import AsyncEnvironment
 from brg.experiment import Experiment
 from brg.experiment._scan import CallbackCheckRateWarning, SlowChunkWarning
 from envs import EnvConfig, EnvDomain, make_env
+from gymnax.wrappers.purerl import LogWrapper
 
 warnings.filterwarnings("ignore", category=CallbackCheckRateWarning)
 warnings.filterwarnings("ignore", category=SlowChunkWarning)
@@ -277,60 +279,34 @@ def resolve_env_config(args: SweepArgs) -> EnvConfig:
     )
 
 
-def load_ppo_config(args: SweepArgs) -> PPOConfig:
-    """Build PPO config for CartPole, Brax MuJoCo (jax_reference MLP), or MinAtar (Young & Tian CNN)."""
-    base_config = PPOConfig()
-    is_brax = args.env_domain == "brax"
-    is_minatar = args.env_domain == "gymnax" and args.env_name.endswith("-MinAtar")
-    if is_brax:
+def load_ppo_config(args: SweepArgs) -> dict[str, Any]:
+    """Build PPO keyword hyperparameters for CartPole, MinAtar, or Brax MuJoCo."""
+    if args.env_domain == "brax":
         rollout_steps = 2048 if args.rollout_steps is None else args.rollout_steps
         num_mini_batch = 32 if args.num_mini_batch is None else args.num_mini_batch
         entropy_coef = 0.0 if args.entropy_coef is None else args.entropy_coef
-        default_actor_lr = base_config.actor_lr
-        default_critic_lr = base_config.critic_lr
-        actor_net = base_config.actor_network_config
-        critic_net = base_config.critic_network_config
-        shared_encoder = False
-    elif is_minatar:
-        env = make_env(resolve_env_config(args), gamma=base_config.gamma)
-        # PureJaxRL / CleanRL MinAtar PPO hyperparameters + Young & Tian (2019) MinAtar CNN.
-        rollout_steps = 128 if args.rollout_steps is None else args.rollout_steps
-        num_mini_batch = 4 if args.num_mini_batch is None else args.num_mini_batch
-        entropy_coef = 0.01 if args.entropy_coef is None else args.entropy_coef
-        default_actor_lr = 2.5e-4
-        default_critic_lr = 2.5e-4
-        minatar_net = NetworkConfig(
-            hiddens=(128,),
-            act_fn="relu",
-            conv_image_shape=(env.observation_shape[0], env.observation_shape[1], env.observation_shape[2]),
-            conv_features=16,
-            conv_kernel_size=(3, 3),
-            conv_strides=(1, 1),
-        )
-        actor_net = minatar_net
-        critic_net = minatar_net
-        shared_encoder = True
+        default_lr = 3e-4
     else:
         rollout_steps = 64 if args.rollout_steps is None else args.rollout_steps
         num_mini_batch = 4 if args.num_mini_batch is None else args.num_mini_batch
-        entropy_coef = base_config.entropy_coef if args.entropy_coef is None else args.entropy_coef
-        lr_scale = rollout_steps / float(base_config.rollout_steps)
-        default_actor_lr = base_config.actor_lr * lr_scale
-        default_critic_lr = base_config.critic_lr * lr_scale
-        actor_net = base_config.actor_network_config
-        critic_net = base_config.critic_network_config
-        shared_encoder = False
-    return base_config.replace(
-        rollout_steps=rollout_steps,
-        epochs=args.epochs,
-        num_mini_batch=num_mini_batch,
-        entropy_coef=entropy_coef,
-        shared_encoder=shared_encoder,
-        actor_lr=default_actor_lr if args.actor_lr is None else args.actor_lr,
-        critic_lr=default_critic_lr if args.critic_lr is None else args.critic_lr,
-        actor_network_config=actor_net,
-        critic_network_config=critic_net,
-    )
+        entropy_coef = 0.01 if args.entropy_coef is None else args.entropy_coef
+        default_lr = 3e-4 * (rollout_steps / 128.0)
+    return {
+        "gamma": 0.99,
+        "rollout_steps": rollout_steps,
+        "epochs": args.epochs,
+        "num_mini_batch": num_mini_batch,
+        "entropy_coef": entropy_coef,
+        "lr": default_lr if args.actor_lr is None else args.actor_lr,
+    }
+
+
+PPO_VARIANT_CLASSES: dict[VariantName, type[PPO]] = {
+    "sync": PPO,
+    "async": PPO,
+    "async_smdp": SemiMDPPPO,
+    "async_smdp_update_observing": ObserveUpdatePPO,
+}
 
 
 VARIANT_DESIGNS: dict[VariantName, tuple[type[Any], ...]] = {
@@ -345,12 +321,12 @@ ALGORITHM_SPECS: dict[AlgorithmName, AlgorithmSpec] = {
     "ppo": AlgorithmSpec(
         name="ppo",
         display_name="PPO",
-        base_ticks=(2, 0, 1, 27),
-        batch_period=lambda cfg: int(cfg.rollout_steps),
-        base_class=PPOBase,
+        base_ticks=(1, 0, 1, 26),
+        batch_period=lambda cfg: int(cfg["rollout_steps"]),
+        base_class=PPO,
         build_config=load_ppo_config,
-        supports_defer_update=True,
-        discount_gamma=lambda cfg: float(cfg.gamma),
+        supports_defer_update=False,
+        discount_gamma=lambda cfg: float(cfg["gamma"]),
     ),
     "treeqn": AlgorithmSpec(
         name="treeqn",
@@ -455,58 +431,66 @@ ALGORITHM_SPECS: dict[AlgorithmName, AlgorithmSpec] = {
 
 def step_one_env_period(
     agent: Any,
-    environment_state: Any,
-    environment_observation: jax.Array,
     async_env: AsyncEnvironment,
-    env_params: Any,
+    environment_observation: jax.Array,
+    max_steps_in_episode: int,
     episode_steps: jax.Array,
     metric_sums: jax.Array,
     update_count: jax.Array,
-    rng: jax.Array,
-) -> tuple[Any, Any, jax.Array, jax.Array, jax.Array, jax.Array, jax.Array, jax.Array]:
+) -> tuple[Any, AsyncEnvironment, jax.Array, jax.Array, jax.Array, jax.Array, jax.Array, jax.Array]:
     """Execute one full env_step_ticks period and fold/commit the arriving boundary observation."""
-    env_period = jnp.int32(async_env.agent_tick_rate)
-    k_inf, k_env0, k_span, k_env1, k_commit = jax.random.split(rng, 5)
+    env_period = jnp.int32(async_env.ticks_per_step)
 
     # Part A: Tick 0 (schedule step on already-committed boundary observation) + span ticks.
     agent = agent.replace(timers={name: timer.clear_tick_flags() for name, timer in agent.timers.items()})
-    agent, _ = agent.schedule(environment_observation, jnp.bool_(True), k_inf)
-    obs0, env_st0, rew0, done0, _ = async_env.step(k_env0, environment_state, agent.previous_action, env_params)
+    agent = agent.schedule(environment_observation, jnp.bool_(True))
+    obs0, env0, rew0, done0, info0 = async_env.step(agent.previous_action)
     span_ticks = env_period - jnp.int32(1)
 
-    def _run_span(carry: tuple[Any, Any]) -> tuple[Any, Any, jax.Array, jax.Array, jax.Array]:
-        ag, es = carry
-        ag = ag.step_non_boundary_span(span_ticks, k_span)
-        n_obs, n_inner, n_rew, n_done, n_info = async_env._env.step(
-            k_env1, es.environment_state, ag.previous_action, env_params
+    def _run_span(
+        carry: tuple[Any, AsyncEnvironment],
+    ) -> tuple[Any, AsyncEnvironment, jax.Array, jax.Array, jax.Array, jax.Array]:
+        ag, cur_env = carry
+        ag = ag.step_non_boundary_span(span_ticks)
+        n_obs, next_env, n_rew, n_done, n_info = cur_env.step(ag.previous_action, dt=span_ticks)
+        return (
+            ag,
+            next_env,
+            jnp.asarray(n_obs, dtype=jnp.float32),
+            jnp.float32(n_rew),
+            jnp.bool_(n_done),
+            jnp.bool_(n_info["obs_ready"]),
         )
-        n_es = AsyncEnvironmentState(
-            time=es.time + span_ticks,
-            environment_state=n_inner,
-            last_transition=(n_obs, n_rew, n_done, n_info),
+
+    def _no_span(
+        carry: tuple[Any, AsyncEnvironment],
+    ) -> tuple[Any, AsyncEnvironment, jax.Array, jax.Array, jax.Array, jax.Array]:
+        ag, cur_env = carry
+        return (
+            ag,
+            cur_env,
+            jnp.asarray(obs0, dtype=jnp.float32),
+            jnp.float32(rew0),
+            jnp.bool_(done0),
+            jnp.bool_(info0["obs_ready"]),
         )
-        return ag, n_es, jnp.asarray(n_obs, dtype=jnp.float32), jnp.float32(n_rew), jnp.bool_(n_done)
 
-    def _no_span(carry: tuple[Any, Any]) -> tuple[Any, Any, jax.Array, jax.Array, jax.Array]:
-        ag, es = carry
-        return ag, es, jnp.asarray(obs0, dtype=jnp.float32), jnp.float32(rew0), jnp.bool_(done0)
-
-    agent, final_es, next_obs, reward, done = jax.lax.cond(
-        span_ticks > 0, _run_span, _no_span, (agent, env_st0)
+    agent, next_async_env, next_obs, reward, done, obs_ready = jax.lax.cond(
+        span_ticks > 0, _run_span, _no_span, (agent, env0)
     )
 
     next_ep_steps = episode_steps + jnp.int32(1)
-    truncated = done & (next_ep_steps >= jnp.int32(env_params.max_steps_in_episode))
-    boundary_info = {"new_observation": jnp.bool_(True), "truncated": truncated}
+    truncated = done & (next_ep_steps >= jnp.int32(max_steps_in_episode))
+    boundary_info = {"obs_ready": obs_ready, "truncated": truncated}
 
     # Part B: Fold/commit arriving boundary observation and pause any newly started update until act finishes.
-    agent, learn_m, _, _ = agent._fold_and_commit(next_obs, reward, done, boundary_info, k_commit)
+    agent, learn_m, _ = agent._fold_and_commit(next_obs, reward, done, boundary_info)
 
     has_upd = ~jnp.isnan(learn_m[0])
     metric_sums = metric_sums + jnp.nan_to_num(learn_m)
     update_count = update_count + has_upd.astype(jnp.float32)
 
-    return agent, final_es, next_obs, reward, done, next_ep_steps, metric_sums, update_count
+    return agent, next_async_env, next_obs, reward, done, next_ep_steps, metric_sums, update_count
 
 
 def _workload_ticks_for_spec(spec: AlgorithmSpec, cfg: Any) -> dict[str, int]:
@@ -568,9 +552,14 @@ def _run_brg_group(
 
     def construct() -> dict[str, Any]:
         async_env = AsyncEnvironment(
-            raw_env, environment_tick_rate=1, agent_tick_rate=experiment.config.env_step_ticks
+            raw_env,
+            env_config=jax.tree.map(jnp.asarray, env_params),
+            rng_key=experiment.next_key(),
+            default_action="repeat_last",
+            ticks_per_step=jnp.int32(experiment.config.env_step_ticks),
+            step_duration=jnp.int32(0),
         )
-        initial_observation, environment_state = async_env.reset(experiment.next_key(), env_params)
+        initial_observation, async_env = async_env.reset()
         workload_ticks = _workload_ticks_for_spec(spec, experiment.config)
         init_kwargs: dict[str, Any] = {
             "designs": designs,
@@ -580,10 +569,10 @@ def _run_brg_group(
         }
         if spec.supports_defer_update:
             init_kwargs["defer_update"] = defer_update
-        agent, _ = agent_class.init(agent_config, action_dim, obs_shape, experiment.next_key(), **init_kwargs)
+        agent = agent_class.init(agent_config, action_dim, obs_shape, experiment.next_key(), **init_kwargs)
         return dict(
             agent=jax.tree.map(jnp.asarray, agent),
-            environment_state=jax.tree.map(jnp.asarray, environment_state),
+            async_env=async_env,
             environment_observation=jnp.asarray(initial_observation, dtype=jnp.float32),
             episode_return=jnp.float32(0.0),
             episode_steps=jnp.int32(0),
@@ -595,7 +584,7 @@ def _run_brg_group(
 
     (
         agent,
-        environment_state,
+        async_env,
         environment_observation,
         episode_return,
         episode_steps,
@@ -611,7 +600,7 @@ def _run_brg_group(
 
             @experiment.on_steps(every=period)
             def run_update(*, agent, metric_sums, update_count):
-                agent, upd_metrics, _ = agent.run_deferred_update(experiment.next_key())
+                agent, upd_metrics = agent.run_deferred_update()
                 return dict(
                     agent=agent,
                     metric_sums=metric_sums + jnp.nan_to_num(upd_metrics),
@@ -624,7 +613,7 @@ def _run_brg_group(
                 when=lambda: (experiment.step >= first_full) & ((experiment.step - first_full) % period == 0),
             )
             def run_update(*, agent, metric_sums, update_count):
-                agent, upd_metrics, _ = agent.run_deferred_update(experiment.next_key())
+                agent, upd_metrics = agent.run_deferred_update()
                 return dict(
                     agent=agent,
                     metric_sums=metric_sums + jnp.nan_to_num(upd_metrics),
@@ -647,12 +636,9 @@ def _run_brg_group(
         )
 
     for _ in experiment.steps(args.total_env_steps):
-        async_env = AsyncEnvironment(
-            raw_env, environment_tick_rate=1, agent_tick_rate=experiment.config.env_step_ticks
-        )
         (
             agent,
-            environment_state,
+            async_env,
             environment_observation,
             reward,
             done,
@@ -661,14 +647,12 @@ def _run_brg_group(
             update_count,
         ) = step_one_env_period(
             agent,
-            environment_state,
-            environment_observation,
             async_env,
-            env_params,
+            environment_observation,
+            int(env_params.max_steps_in_episode),
             episode_steps,
             metric_sums,
             update_count,
-            experiment.next_key(),
         )
         episode_return = episode_return + reward
         bin_return_sum = bin_return_sum + jnp.where(done, episode_return, jnp.float32(0.0))
@@ -706,318 +690,560 @@ def _variant_is_complete(variant_dir: Path, expected_runs: int, expected_bins: i
 
 def _step_one_env_period_unified(
     agent: Any,
-    environment_state: Any,
-    environment_observation: jax.Array,
     async_env: AsyncEnvironment,
+    environment_observation: jax.Array,
+    ep_return: jax.Array,
+    ep_steps: jax.Array,
+    max_steps_in_episode: int,
     batch_period: int,
-    rng: jax.Array,
-) -> tuple[Any, Any, jax.Array, jax.Array, jax.Array, jax.Array, jax.Array]:
-    """Advance one unified Env period with a single inner env step, returning unnormalized episode stats."""
-    env_period = jnp.int32(async_env.agent_tick_rate)
-    k_inf, k_span, k_env, k_commit = jax.random.split(rng, 4)
+) -> tuple[Any, AsyncEnvironment, jax.Array, jax.Array, jax.Array, jax.Array, jax.Array, jax.Array, jax.Array]:
+    """Advance one AsyncEnvironment period and return updated (agent, async_env) plus episode stats."""
+    env_period = jnp.int32(async_env.ticks_per_step)
 
     agent = agent.replace(timers={name: timer.clear_tick_flags() for name, timer in agent.timers.items()})
-    agent, _ = agent.schedule(environment_observation, jnp.bool_(True), k_inf)
+    agent = agent.schedule(environment_observation, jnp.bool_(True))
+    obs0, env0, rew0, done0, info0 = async_env.step(agent.previous_action)
     span_ticks = env_period - jnp.int32(1)
-    agent = jax.lax.cond(
-        span_ticks > 0,
-        lambda ag: ag.step_non_boundary_span(span_ticks, k_span),
-        lambda ag: ag,
-        agent,
-    )
 
-    n_obs, n_inner, n_rew, n_done, n_info = async_env.step_wrapped(
-        k_env, environment_state.environment_state, agent.previous_action
+    def _run_span(carry: tuple[Any, AsyncEnvironment]):
+        ag, cur_env = carry
+        ag = ag.step_non_boundary_span(span_ticks)
+        n_obs, next_env, n_rew, n_done, n_info = cur_env.step(ag.previous_action, dt=span_ticks)
+        return ag, next_env, jnp.asarray(n_obs, dtype=jnp.float32), jnp.float32(n_rew), jnp.bool_(n_done), n_info
+
+    def _no_span(carry: tuple[Any, AsyncEnvironment]):
+        ag, cur_env = carry
+        return ag, cur_env, jnp.asarray(obs0, dtype=jnp.float32), jnp.float32(rew0), jnp.bool_(done0), info0
+
+    agent, next_async_env, next_obs, reward, done, n_info = jax.lax.cond(
+        span_ticks > 0, _run_span, _no_span, (agent, env0)
     )
-    final_es = AsyncEnvironmentState(
-        time=environment_state.time + env_period,
-        environment_state=n_inner,
-        last_transition=(n_obs, n_rew, n_done, n_info),
+    next_ep_steps = ep_steps + jnp.int32(1)
+    next_ep_ret = ep_return + reward
+    truncated = (
+        jnp.bool_(n_info["truncated"])
+        if "truncated" in n_info
+        else (done & (next_ep_steps >= jnp.int32(max_steps_in_episode)))
     )
-    next_obs = jnp.asarray(n_obs, dtype=jnp.float32)
-    reward = jnp.float32(n_rew)
-    done = jnp.bool_(n_done)
-    truncated = jnp.bool_(n_info["truncated"])
-    true_next_obs = jnp.asarray(n_info["true_next_obs"], dtype=jnp.float32)
-    ep_done = jnp.bool_(n_info["returned_episode"])
-    ep_return = jnp.float32(n_info["returned_episode_returns"])
+    true_next_obs = (
+        jnp.asarray(n_info["true_next_obs"], dtype=jnp.float32) if "true_next_obs" in n_info else next_obs
+    )
+    ep_done = jnp.bool_(n_info["returned_episode"]) if "returned_episode" in n_info else done
+    finished_return = (
+        jnp.float32(n_info["returned_episode_returns"]) if "returned_episode_returns" in n_info else next_ep_ret
+    )
+    out_ep_return = jnp.where(done, jnp.float32(0.0), next_ep_ret)
+    out_ep_steps = jnp.where(done, jnp.int32(0), next_ep_steps)
 
     boundary_info = {
-        "new_observation": jnp.bool_(True),
+        "obs_ready": jnp.bool_(n_info["obs_ready"]),
         "truncated": truncated,
         "true_next_obs": true_next_obs,
     }
     prev_cursor = agent._schedule_cursor() if hasattr(agent, "_schedule_cursor") else jnp.int32(0)
-    agent, learn_m, _, _ = agent._fold_and_commit(next_obs, reward, done, boundary_info, k_commit)
+    agent, learn_m, _ = agent._fold_and_commit(next_obs, reward, done, boundary_info)
     next_cursor = agent._schedule_cursor() if hasattr(agent, "_schedule_cursor") else jnp.int32(0)
     rollout_filled = (prev_cursor == jnp.int32(batch_period - 1)) & (next_cursor == jnp.int32(0))
-    return agent, final_es, next_obs, ep_done, ep_return, learn_m, rollout_filled
-
-
-def _step_ppo_deferred_light(
-    agent_light: PPOBase,
-    active_params: Any,
-    environment_state: AsyncEnvironmentState,
-    environment_observation: jax.Array,
-    async_env: AsyncEnvironment,
-    batch_period: int,
-    rng: jax.Array,
-) -> tuple[PPOBase, AsyncEnvironmentState, jax.Array, jax.Array, jax.Array, jax.Array, jax.Array, jax.Array, tuple[jax.Array, ...]]:
-    """Advance one PPO deferred-update env period without copying pending params, Adam opt_state, or rollout buffers."""
-    env_period = jnp.int32(async_env.agent_tick_rate)
-    k_inf, k_span, k_env, _k_commit = jax.random.split(rng, 4)
-
-    lt_in = agent_light.timers["learn"]
-    was_active = lt_in.ticks_left > 0
-    was_upd_pending = agent_light.update_pending
-    # Setting pending=value lets XLA CSE eliminate TimedMethod.step weight copies inside vmap.
-    agent = agent_light._set_timer("learn", lt_in.replace(value=active_params, pending=active_params))
-    agent = agent.replace(timers={name: timer.clear_tick_flags() for name, timer in agent.timers.items()})
-    agent, _ = agent.schedule(environment_observation, jnp.bool_(True), k_inf)
-    span_ticks = env_period - jnp.int32(1)
-    agent = jax.lax.cond(
-        span_ticks > 0,
-        lambda ag: ag.step_non_boundary_span(span_ticks, k_span),
-        lambda ag: ag,
+    return (
         agent,
+        next_async_env,
+        next_obs,
+        out_ep_return,
+        out_ep_steps,
+        ep_done,
+        finished_return,
+        learn_m,
+        rollout_filled,
     )
 
-    n_obs, n_inner, n_rew, n_done, n_info = async_env.step_wrapped(
-        k_env, environment_state.environment_state, agent.previous_action
-    )
-    final_es = AsyncEnvironmentState(
-        time=environment_state.time + env_period,
-        environment_state=n_inner,
-        last_transition=(n_obs, n_rew, n_done, n_info),
-    )
-    next_obs = jnp.asarray(n_obs, dtype=jnp.float32)
-    reward = jnp.float32(n_rew)
-    done = jnp.bool_(n_done)
-    truncated = jnp.bool_(n_info["truncated"])
-    terminated = done & (~truncated)
-    true_next_obs = jnp.asarray(n_info["true_next_obs"], dtype=jnp.float32)
-    ep_done = jnp.bool_(n_info["returned_episode"])
-    ep_return = jnp.float32(n_info["returned_episode_returns"])
 
-    should_fold = agent.has_previous | agent._inference_active()
-    already_done = agent.pending_terminated | agent.pending_truncated
-    _, acc_rew, _, _ = agent.on_missed_interaction(
-        (next_obs, agent.pending_reward, already_done, {}),
-        (next_obs, reward, terminated | truncated, {}),
-        agent.pending_duration,
-        jnp.float32(agent.agent_discount_factor),
-    )
-    folded_reward = jnp.where(
-        agent.pending_duration == 0, reward, jnp.where(already_done, agent.pending_reward, acc_rew)
-    )
-    agent = agent.replace(
-        pending_reward=jnp.where(should_fold, folded_reward, agent.pending_reward),
-        pending_terminated=jnp.where(
-            should_fold & (~already_done), agent.pending_terminated | terminated, agent.pending_terminated
-        ),
-        pending_truncated=jnp.where(
-            should_fold & (~already_done), agent.pending_truncated | truncated, agent.pending_truncated
-        ),
-        pending_duration=jnp.where(
-            should_fold & (~already_done), agent.pending_duration + jnp.int32(1), agent.pending_duration
-        ),
+def _step_smdp_env_period(
+    agent: SemiMDPPPO,
+    async_env: AsyncEnvironment,
+    observation: jax.Array,
+    reward: jax.Array,
+    done: jax.Array,
+    truncated: jax.Array,
+    max_steps_in_episode: int,
+) -> tuple[
+    SemiMDPPPO,
+    AsyncEnvironment,
+    jax.Array,
+    jax.Array,
+    jax.Array,
+    jax.Array,
+    jax.Array,
+    jax.Array,
+    jax.Array,
+]:
+    """Step one (SemiMDPPPO, AsyncEnvironment) pair across ticks_per_step ticks sending None until act_ready."""
+    total_ticks = jnp.int32(async_env.ticks_per_step)
+    agent0, action0, meta0 = agent.step(
+        observation,
+        reward,
+        done,
+        {"obs_ready": jnp.bool_(True), "truncated": truncated},
     )
 
-    was_updating = agent.timers["learn"].ticks_left > 0
-    should_commit = agent.has_previous & (~agent._inference_blocked())
-    loc, full_flag = agent.buffer_state[0], agent.buffer_state[1]
-    next_loc = (loc + jnp.int32(1)) % jnp.int32(batch_period)
-    next_full = full_flag | (next_loc == 0)
-    rollout_full = should_commit & (next_loc == 0)
+    def _single_tick_period(_: None):
+        next_obs, next_env, next_rew, next_done, next_info = jax.lax.cond(
+            meta0["has_action"],
+            lambda cur_env: cur_env.step(action0, dt=1),
+            lambda cur_env: cur_env.step(None, dt=1),
+            async_env,
+        )
+        return agent0, next_env, next_obs, next_rew, next_done, next_info, meta0["learn"]
 
-    encoded_next = agent._encode_next_observation(true_next_obs)
-    val_est, log_prob = agent.previous_value_and_log_prob
-    base_row = (
-        agent.previous_agent_state.astype(default_float()).reshape(-1),
-        agent.previous_action,
-        agent.pending_reward,
-        agent.pending_terminated | agent.pending_truncated,
-        agent.pending_terminated,
-        encoded_next.astype(default_float()).reshape(-1),
-        val_est,
-        log_prob,
+    def _multi_tick_period(_: None):
+        _, env1, _, _, _ = async_env.step(None, dt=1)
+
+        def _idle_tick(_: jax.Array, carry: tuple[SemiMDPPPO, jax.Array]) -> tuple[SemiMDPPPO, jax.Array]:
+            cur_agent, cur_metrics = carry
+            cur_agent, _, step_meta = cur_agent.step(observation, 0.0, False, {"obs_ready": False})
+            merged = jnp.where(jnp.isnan(step_meta["learn"][0]), cur_metrics, step_meta["learn"])
+            return cur_agent, merged
+
+        mid_agent, mid_metrics = jax.lax.fori_loop(
+            jnp.int32(1),
+            total_ticks - jnp.int32(1),
+            _idle_tick,
+            (agent0, meta0["learn"]),
+        )
+        env_mid = jax.lax.cond(
+            total_ticks > jnp.int32(2),
+            lambda cur_env: cur_env.step(None, dt=total_ticks - jnp.int32(2))[1],
+            lambda cur_env: cur_env,
+            env1,
+        )
+        final_agent, final_action, final_meta = mid_agent.step(observation, 0.0, False, {"obs_ready": False})
+        final_metrics = jnp.where(jnp.isnan(final_meta["learn"][0]), mid_metrics, final_meta["learn"])
+        next_obs, next_env, next_rew, next_done, next_info = jax.lax.cond(
+            final_meta["has_action"],
+            lambda cur_env: cur_env.step(final_action, dt=1),
+            lambda cur_env: cur_env.step(None, dt=1),
+            env_mid,
+        )
+        return final_agent, next_env, next_obs, next_rew, next_done, next_info, final_metrics
+
+    agent_out, next_env, next_obs, next_rew, next_done, next_info, learn_metrics = jax.lax.cond(
+        total_ticks == jnp.int32(1),
+        _single_tick_period,
+        _multi_tick_period,
+        None,
     )
-    transition_row = (*base_row, agent.pending_duration) if agent.use_semi_mdp else base_row
-
-    lt_now = agent.timers["learn"]
-    next_ticks = jnp.where(rollout_full, jnp.maximum(jnp.int32(0), lt_now.default_ticks), lt_now.ticks_left)
-    started_now = should_commit & (~was_updating) & (next_ticks > 0)
-    lt_final = lt_now.replace(
-        ticks_left=jnp.where(started_now, jnp.int32(0), next_ticks),
-        active=jnp.where(rollout_full, jnp.bool_(False), lt_now.active),
-        discarded=jnp.where(rollout_full, jnp.bool_(False), lt_now.discarded),
+    ep_done = jnp.bool_(next_info["returned_episode"])
+    fin_ret = jnp.float32(next_info["returned_episode_returns"])
+    ep_len = jnp.int32(next_info["returned_episode_lengths"])
+    next_done_b = jnp.bool_(next_done)
+    next_trunc = next_done_b & (ep_len >= jnp.int32(max_steps_in_episode))
+    return (
+        agent_out,
+        next_env,
+        jnp.asarray(next_obs, dtype=jnp.float32),
+        jnp.float32(next_rew),
+        next_done_b,
+        next_trunc,
+        ep_done,
+        fin_ret,
+        learn_metrics,
     )
-    agent = agent._set_timer("learn", lt_final).replace(
-        buffer_state=(jnp.where(should_commit, next_loc, loc), jnp.where(should_commit, next_full, full_flag), None),
-        pending_reward=jnp.where(should_commit, jnp.float32(0.0), agent.pending_reward),
-        pending_terminated=jnp.where(should_commit, jnp.bool_(False), agent.pending_terminated),
-        pending_truncated=jnp.where(should_commit, jnp.bool_(False), agent.pending_truncated),
-        pending_duration=jnp.where(should_commit, jnp.int32(0), agent.pending_duration),
-        has_previous=jnp.where(rollout_full, jnp.bool_(False), agent.has_previous),
-        update_pending=jnp.where(started_now, jnp.bool_(True), agent.update_pending),
-    )
-    swapped = (was_active | (was_upd_pending & (~agent.update_pending))) & (lt_final.ticks_left == 0)
-    agent_out_light = agent._set_timer("learn", lt_final.replace(value=None, pending=None))
-    return agent_out_light, final_es, next_obs, ep_done, ep_return, rollout_full, swapped, loc, transition_row
 
 
-def _build_ppo_fast_bin_runner(
-    env: Any,
-    ratio_arrays: dict[str, jax.Array],
-    run_keys: jax.Array,
-    batch_period: int,
+def _flush_ppo_dt_metrics(
+    output_directory: Path,
+    args: SweepArgs,
+    spec: AlgorithmSpec,
+    variant: VariantName,
+    learning_sync_ratio: float,
+    ratio_configs: list[dict[str, int]],
+    all_mean_ret: np.ndarray,
+    all_ep_cnt: np.ndarray,
+    all_mean_met: np.ndarray,
     logging_frequency: int,
-    num_ratios: int,
-    num_seeds: int,
-    num_metrics: int,
-    vmap_deferred_update: Callable[..., Any],
-) -> Callable[..., Any]:
-    """Build a jitted per-bin runner for deferred PPO that keeps params, opt_state, and buffers outside vmap."""
-
-    def _step_one_ppo_light(ag_light, active_p, env_state, obs, et, step_key):
-        async_env = AsyncEnvironment(env, environment_tick_rate=1, agent_tick_rate=et)
-        return _step_ppo_deferred_light(ag_light, active_p, env_state, obs, async_env, batch_period, step_key)
-
-    vmap_step_ppo_light = jax.vmap(
-        lambda ag_s, ap_s, es_s, ob_s, et, key_s: jax.vmap(_step_one_ppo_light, in_axes=(0, 0, 0, 0, None, 0))(
-            ag_s, ap_s, es_s, ob_s, et, key_s
-        ),
-        in_axes=(0, 0, 0, 0, 0, 0),
+    elapsed: float,
+) -> None:
+    """Write all collected logging bins for a dt-summed PPO variant to BRG JSONL files."""
+    metric_handles = _open_brg_metric_writers(
+        output_directory,
+        args,
+        spec,
+        variant,
+        learning_sync_ratio,
+        1.0,
+        ratio_configs,
+        resume_max_step=0,
     )
-    r_idx_grid = jnp.arange(num_ratios, dtype=jnp.int32)[:, None]
-    s_idx_grid = jnp.arange(num_seeds, dtype=jnp.int32)[None, :]
-
-    def _swap_ready_ratios(act_p, pend_p, ratio_swapped):
-        def _check_r(r_idx, cur_ap):
-            return jax.lax.cond(
-                ratio_swapped[r_idx],
-                lambda t_ap: jax.tree.map(lambda a, p: a.at[r_idx].set(p[r_idx]), t_ap, pend_p),
-                lambda x: x,
-                cur_ap,
+    wall = time.time()
+    try:
+        for bin_idx in range(all_mean_ret.shape[2]):
+            _write_bin_metrics(
+                metric_handles,
+                PPO.metric_names,
+                all_mean_ret[:, :, bin_idx],
+                all_ep_cnt[:, :, bin_idx],
+                all_mean_met[:, :, bin_idx, :],
+                (bin_idx + 1) * logging_frequency,
+                elapsed,
+                wall,
             )
+    finally:
+        for handle in metric_handles:
+            handle.close()
 
-        return jax.lax.fori_loop(0, num_ratios, _check_r, act_p)
 
-    def _update_ready_ratios(upd_carry, ratio_needs_update, upd_keys):
-        def _check_r(r_idx, inner):
-            def _upd_r(target):
-                ag_l, ap, pp, ao, co, bs, ms, uc = target
-                ag_slice = jax.tree.map(lambda leaf: leaf[r_idx], ag_l)
-                ap_slice = jax.tree.map(lambda leaf: leaf[r_idx], ap)
-                pp_slice = jax.tree.map(lambda leaf: leaf[r_idx], pp)
-                ao_slice = jax.tree.map(lambda leaf: leaf[r_idx], ao)
-                co_slice = None if co is None else jax.tree.map(lambda leaf: leaf[r_idx], co)
-                bs_slice = jax.tree.map(lambda leaf: leaf[r_idx], bs)
-                full_slice = ag_slice._set_timer(
-                    "learn", ag_slice.timers["learn"].replace(value=ap_slice, pending=pp_slice)
-                ).replace(
-                    actor_train_state=ag_slice.actor_train_state.replace(opt_state=ao_slice),
-                    critic_train_state=(
-                        None
-                        if ag_slice.critic_train_state is None
-                        else ag_slice.critic_train_state.replace(opt_state=co_slice)
-                    ),
-                    buffer_state=(ag_slice.buffer_state[0], ag_slice.buffer_state[1], bs_slice),
-                )
-                new_slice, upd_m, _ = vmap_deferred_update(full_slice, upd_keys[r_idx])
-                ap = jax.tree.map(lambda full, upd: full.at[r_idx].set(upd), ap, new_slice.timers["learn"].value)
-                pp = jax.tree.map(lambda full, upd: full.at[r_idx].set(upd), pp, new_slice.timers["learn"].pending)
-                ao = jax.tree.map(lambda full, upd: full.at[r_idx].set(upd), ao, new_slice.actor_train_state.opt_state)
-                co = (
-                    None
-                    if co is None
-                    else jax.tree.map(
-                        lambda full, upd: full.at[r_idx].set(upd), co, new_slice.critic_train_state.opt_state
-                    )
-                )
-                ms = ms.at[r_idx].add(jnp.nan_to_num(upd_m))
-                uc = uc.at[r_idx].add(jnp.float32(1.0))
-                return ag_l, ap, pp, ao, co, bs, ms, uc
+def _run_ppo_dt_variant(
+    spec: AlgorithmSpec,
+    variant: VariantName,
+    agent_config: dict[str, Any],
+    args: SweepArgs,
+    learning_sync_ratio: float,
+    output_directory: Path,
+    ratio_configs: list[dict[str, int]],
+) -> Path:
+    """Run stock-standard Sync or Async PPO by summing dt into env.step(action, dt=dt) without obs_ready checks."""
+    raw_env, env_params, _continuous, action_dim, _obs_shape, max_steps_in_episode = _resolve_fused_env(
+        args, spec, agent_config
+    )
+    logged_env = LogWrapper(raw_env) if env_params is not None else raw_env
+    logging_frequency = max(1, args.total_env_steps // args.num_eval_bins)
+    num_bins = args.total_env_steps // logging_frequency
+    num_seeds = args.num_seeds
+    num_metrics = len(PPO.metric_names)
+    rollout_steps = int(agent_config["rollout_steps"])
+    rollouts_per_chunk = max(1, min(64, math.ceil(args.total_env_steps / max(1, rollout_steps))))
+    array_env_params = None if env_params is None else jax.tree.map(jnp.asarray, env_params)
 
-            return jax.lax.cond(ratio_needs_update[r_idx], _upd_r, lambda x: x, inner)
-
-        return jax.lax.fori_loop(0, num_ratios, _check_r, upd_carry)
-
-    @jax.jit
-    def _run_bin(agents_in, env_states_in, obs_in, bin_start_step):
-        active_p0 = agents_in.timers["learn"].value
-        pending_p0 = agents_in.timers["learn"].pending
-        actor_opt0 = agents_in.actor_train_state.opt_state
-        critic_opt0 = None if agents_in.critic_train_state is None else agents_in.critic_train_state.opt_state
-        bufs0 = agents_in.buffer_state[2]
-        ags_light0 = agents_in._set_timer("learn", agents_in.timers["learn"].replace(value=None, pending=None)).replace(
-            actor_train_state=agents_in.actor_train_state.replace(opt_state=None),
-            critic_train_state=(
-                None if agents_in.critic_train_state is None else agents_in.critic_train_state.replace(opt_state=None)
-            ),
-            buffer_state=(agents_in.buffer_state[0], agents_in.buffer_state[1], None),
+    def _init_seed(seed_val: jax.Array, pt: jax.Array, at: jax.Array, ut: jax.Array, et: jax.Array):
+        env_key, agent_key = jax.random.split(jax.random.key(seed_val))
+        async_env = AsyncEnvironment(
+            logged_env,
+            env_config=array_env_params,
+            rng_key=env_key,
+            default_action="repeat_last",
+            ticks_per_step=et,
+            step_duration=jnp.int32(0),
+        )
+        obs0, async_env = async_env.reset()
+        obs0_f32 = jnp.asarray(obs0, dtype=jnp.float32)
+        agent = PPO.init(
+            action_dim,
+            obs0_f32,
+            agent_key,
+            perceive_ticks=pt,
+            act_ticks=at,
+            learn_ticks=ut,
+            **agent_config,
+        )
+        agent, action0, meta0 = agent.step(obs0_f32)
+        return (
+            jax.tree.map(jnp.asarray, agent),
+            jax.tree.map(jnp.asarray, async_env),
+            action0,
+            jnp.int32(meta0["dt"]),
+            jnp.zeros((num_bins,), dtype=jnp.float32),
+            jnp.zeros((num_bins,), dtype=jnp.float32),
+            jnp.zeros((num_bins, num_metrics), dtype=jnp.float32),
+            jnp.zeros((num_bins,), dtype=jnp.float32),
         )
 
-        def _scan_body(carry, local_step):
-            ag_l, act_p, pend_p, a_opt, c_opt, bufs, ess, obs, ret_sum, ep_cnt, m_sums, u_cnts = carry
-            global_step = bin_start_step + local_step
-            step_keys = jax.vmap(jax.vmap(lambda k: jax.random.fold_in(k, global_step)))(run_keys)
-            ag_l, ess, obs, ep_done, ep_ret, rollout_filled, swapped, loc, trow = vmap_step_ppo_light(
-                ag_l, act_p, ess, obs, ratio_arrays["env_step_ticks"], step_keys
+    def _init_group(pt_arr, at_arr, ut_arr, et_arr, seed_ids):
+        return jax.vmap(
+            lambda pt, at, ut, et: jax.vmap(_init_seed, in_axes=(0, None, None, None, None))(seed_ids, pt, at, ut, et)
+        )(pt_arr, at_arr, ut_arr, et_arr)
+
+    init_group_jit = jax.jit(_init_group)
+
+    def _advance_seed_chunk(
+        ag: PPO,
+        ev: AsyncEnvironment,
+        act: jax.Array,
+        dt_val: jax.Array,
+        ret_sums: jax.Array,
+        ep_counts: jax.Array,
+        met_sums: jax.Array,
+        upd_counts: jax.Array,
+        et: jax.Array,
+    ):
+        inf_dt = jnp.maximum(jnp.int32(1), jnp.int32(ag.perceive_ticks) + jnp.int32(ag.act_ticks))
+        upd_dt = inf_dt + jnp.int32(ag.learn_ticks)
+
+        def _env_and_store(c_ag: PPO, c_ev: AsyncEnvironment, c_act: jax.Array, c_dt: jax.Array, r_sum: jax.Array, e_cnt: jax.Array):
+            obs, next_ev, reward, done, info = c_ev.step(c_act, dt=c_dt)
+            env_steps_now = next_ev._buffer.time // jnp.int32(et)
+            in_budget = env_steps_now <= jnp.int32(args.total_env_steps)
+            ep_finished = jnp.bool_(done) & jnp.bool_(info["obs_ready"]) & in_budget
+            bin_idx = jnp.clip(
+                (env_steps_now - jnp.int32(1)) // jnp.int32(logging_frequency),
+                0,
+                num_bins - 1,
             )
-            ret_sum = ret_sum + jnp.where(ep_done, ep_ret, jnp.float32(0.0))
+            ep_ret = jnp.float32(info["returned_episode_returns"])
+            ep_len = jnp.int32(info["returned_episode_lengths"])
+            r_sum = jnp.where(ep_finished, r_sum.at[bin_idx].add(ep_ret), r_sum)
+            e_cnt = jnp.where(ep_finished, e_cnt.at[bin_idx].add(jnp.float32(1.0)), e_cnt)
+            truncated = jnp.bool_(done) & (ep_len >= jnp.int32(max_steps_in_episode))
+            obs_f32 = jnp.asarray(obs, dtype=jnp.float32)
+            stored_ag = c_ag._store_transition(obs_f32, reward, done, {"truncated": truncated})
+            return stored_ag, next_ev, obs_f32, r_sum, e_cnt, bin_idx, in_budget
+
+        def _collect_step(carry, _):
+            c_ag, c_ev, c_act, c_dt, r_sum, e_cnt = carry
+            stored_ag, next_ev, obs_f32, r_sum, e_cnt, _, _ = _env_and_store(c_ag, c_ev, c_act, c_dt, r_sum, e_cnt)
+            next_ag, next_act = stored_ag._record_decision(obs_f32)
+            return (next_ag, next_ev, next_act, inf_dt, r_sum, e_cnt), None
+
+        def _one_rollout(carry, _):
+            c_ag, c_ev, c_act, c_dt, r_sum, e_cnt, m_sum, u_cnt = carry
+            (c_ag, c_ev, c_act, c_dt, r_sum, e_cnt), _ = jax.lax.scan(
+                _collect_step,
+                (c_ag, c_ev, c_act, c_dt, r_sum, e_cnt),
+                None,
+                length=rollout_steps - 1,
+            )
+            stored_ag, next_ev, obs_f32, r_sum, e_cnt, bin_idx, in_budget = _env_and_store(
+                c_ag, c_ev, c_act, c_dt, r_sum, e_cnt
+            )
+            updated_ag, metrics = stored_ag.update(stored_ag.buffer)
+            next_ag, next_act = updated_ag._record_decision(obs_f32)
+            m_sum = jnp.where(in_budget, m_sum.at[bin_idx].add(jnp.nan_to_num(metrics)), m_sum)
+            u_cnt = jnp.where(in_budget, u_cnt.at[bin_idx].add(jnp.float32(1.0)), u_cnt)
+            return (next_ag, next_ev, next_act, upd_dt, r_sum, e_cnt, m_sum, u_cnt), None
+
+        final_carry, _ = jax.lax.scan(
+            _one_rollout,
+            (ag, ev, act, dt_val, ret_sums, ep_counts, met_sums, upd_counts),
+            None,
+            length=rollouts_per_chunk,
+        )
+        return final_carry
+
+    run_group_chunk = jax.jit(
+        jax.vmap(
+            jax.vmap(_advance_seed_chunk, in_axes=(0, 0, 0, 0, 0, 0, 0, 0, None), axis_name="_seed"),
+            in_axes=(0, 0, 0, 0, 0, 0, 0, 0, 0),
+            axis_name="_ratio",
+        )
+    )
+
+    seed_ids = jnp.arange(num_seeds, dtype=jnp.int32)
+    num_ratios = len(ratio_configs)
+    all_mean_ret = np.full((num_ratios, num_seeds, num_bins), np.nan, dtype=np.float32)
+    all_ep_cnt = np.zeros((num_ratios, num_seeds, num_bins), dtype=np.float32)
+    all_mean_met = np.full((num_ratios, num_seeds, num_bins, num_metrics), np.nan, dtype=np.float32)
+
+    group_size = 4
+    t_start = time.perf_counter()
+    for start in range(0, num_ratios, group_size):
+        sub_cfgs = ratio_configs[start : start + group_size]
+        end = start + len(sub_cfgs)
+        pt_arr = jnp.asarray([c["perceive_ticks"] for c in sub_cfgs], dtype=jnp.int32)
+        at_arr = jnp.asarray([c["act_ticks"] for c in sub_cfgs], dtype=jnp.int32)
+        ut_arr = jnp.asarray([c["update_ticks"] for c in sub_cfgs], dtype=jnp.int32)
+        et_arr = jnp.asarray([c["env_step_ticks"] for c in sub_cfgs], dtype=jnp.int32)
+        ag, ev, act, dt_val, r_sums, e_cnts, m_sums, u_cnts = init_group_jit(
+            pt_arr, at_arr, ut_arr, et_arr, seed_ids
+        )
+        while int(jnp.min(ev._buffer.time // et_arr[:, None])) < args.total_env_steps:
+            ag, ev, act, dt_val, r_sums, e_cnts, m_sums, u_cnts = run_group_chunk(
+                ag, ev, act, dt_val, r_sums, e_cnts, m_sums, u_cnts, et_arr
+            )
+        mean_ret = jnp.where(e_cnts > 0, r_sums / jnp.maximum(e_cnts, 1.0), jnp.nan)
+        mean_met = jnp.where(u_cnts[..., None] > 0, m_sums / jnp.maximum(u_cnts[..., None], 1.0), jnp.nan)
+        all_mean_ret[start:end] = np.asarray(mean_ret)
+        all_ep_cnt[start:end] = np.asarray(e_cnts)
+        all_mean_met[start:end] = np.asarray(mean_met)
+        for offset_idx, ratio_cfg in enumerate(sub_cfgs):
+            tail_mean = float(np.nanmean(all_mean_ret[start + offset_idx, :, -min(5, num_bins) :]))
+            print(
+                f"[{args.env_name}:ppo:{variant}] ratio {ratio_cfg['ratio_num']}:{ratio_cfg['ratio_den']} "
+                f"done in {time.perf_counter() - t_start:.1f}s (tail mean return={tail_mean:.1f})",
+                flush=True,
+            )
+
+    _flush_ppo_dt_metrics(
+        output_directory,
+        args,
+        spec,
+        variant,
+        learning_sync_ratio,
+        ratio_configs,
+        all_mean_ret,
+        all_ep_cnt,
+        all_mean_met,
+        logging_frequency,
+        time.perf_counter() - t_start,
+    )
+    return output_directory
+
+
+def _run_ppo_variant(
+    spec: AlgorithmSpec,
+    variant: VariantName,
+    agent_config: dict[str, Any],
+    args: SweepArgs,
+    learning_sync_ratio: float,
+    output_directory: Path,
+    ratio_configs: list[dict[str, int]],
+) -> Path:
+    """Run one PPO variant across all ratios x num_seeds."""
+    if variant in ("sync", "async"):
+        return _run_ppo_dt_variant(
+            spec, variant, agent_config, args, learning_sync_ratio, output_directory, ratio_configs
+        )
+
+    raw_env, env_params, _continuous, action_dim, _obs_shape, max_steps_in_episode = _resolve_fused_env(
+        args, spec, agent_config
+    )
+    logged_env = LogWrapper(raw_env) if env_params is not None else raw_env
+    agent_cls = PPO_VARIANT_CLASSES[variant]
+    reward_gamma = float(agent_config["gamma"])
+    logging_frequency = max(1, args.total_env_steps // args.num_eval_bins)
+    num_bins = args.total_env_steps // logging_frequency
+    num_seeds = args.num_seeds
+    num_metrics = len(agent_cls.metric_names)
+    array_env_params = None if env_params is None else jax.tree.map(jnp.asarray, env_params)
+    ratio_arrays = {
+        field: jnp.asarray([cfg[field] for cfg in ratio_configs], dtype=jnp.int32)
+        for field in ("perceive_ticks", "act_ticks", "update_ticks", "env_step_ticks")
+    }
+    brg_dir = output_directory / "_brg"
+    if not args.resume:
+        shutil.rmtree(brg_dir, ignore_errors=True)
+    brg_dir.mkdir(parents=True, exist_ok=True)
+
+    experiment = Experiment(
+        project=f"async-rl-ppo-{variant}",
+        config={
+            "algorithm": "ppo",
+            "variant": variant,
+            "learning_sync_ratio": learning_sync_ratio,
+            "reward_gamma": reward_gamma,
+            "num_seeds": num_seeds,
+            "num_ratios": len(ratio_configs),
+        },
+        jit_loop=False,
+        output_dir=str(brg_dir),
+        use_wandb=False,
+        use_stdout=False,
+        use_progress_bar=False,
+        ignore_cli=True,
+    )
+
+    def _init_one(seed_val: jax.Array, pt: jax.Array, at: jax.Array, ut: jax.Array, et: jax.Array):
+        env_key, agent_key = jax.random.split(jax.random.key(seed_val))
+        async_env = AsyncEnvironment(
+            logged_env,
+            env_config=array_env_params,
+            rng_key=env_key,
+            default_action="repeat_last",
+            ticks_per_step=et,
+            step_duration=jnp.int32(0),
+        )
+        obs0, async_env = async_env.reset()
+        obs0_f32 = jnp.asarray(obs0, dtype=jnp.float32)
+        agent = agent_cls.init(
+            action_dim,
+            obs0_f32,
+            agent_key,
+            perceive_ticks=pt,
+            act_ticks=at,
+            learn_ticks=ut,
+            **agent_config,
+        )
+        return (
+            jax.tree.map(jnp.asarray, agent),
+            jax.tree.map(jnp.asarray, async_env),
+            obs0_f32,
+            jnp.float32(0.0),
+            jnp.bool_(False),
+            jnp.bool_(False),
+        )
+
+    def construct() -> dict[str, Any]:
+        seed_ids = jnp.arange(num_seeds, dtype=jnp.int32)
+        init_grid = jax.vmap(
+            lambda pt, at, ut, et: jax.vmap(_init_one, in_axes=(0, None, None, None, None))(seed_ids, pt, at, ut, et)
+        )
+        ag, ev, ob, rw, dn, tr = init_grid(
+            ratio_arrays["perceive_ticks"],
+            ratio_arrays["act_ticks"],
+            ratio_arrays["update_ticks"],
+            ratio_arrays["env_step_ticks"],
+        )
+        return dict(
+            agents=ag,
+            async_envs=ev,
+            observations=ob,
+            rewards=rw,
+            dones=dn,
+            truncateds=tr,
+        )
+
+    agents, async_envs, observations, rewards, dones, truncateds = experiment.init_state(construct)
+    _register_brg_checkpoints(experiment)
+
+    step_seeds = jax.vmap(
+        lambda ag, ev, ob, rw, dn, tr: _step_smdp_env_period(
+            ag, ev, ob, rw, dn, tr, max_steps_in_episode
+        ),
+        axis_name="_seed",
+    )
+
+    def _scan_one_ratio(ag_r, ev_r, ob_r, rw_r, dn_r, tr_r):
+        def _body(carry, _):
+            ag, ev, ob, rw, dn, tr, ret_sum, ep_cnt, m_sum, u_cnt = carry
+            ag, ev, ob, rw, dn, tr, ep_done, fin_ret, learn_m = step_seeds(ag, ev, ob, rw, dn, tr)
+            ret_sum = ret_sum + jnp.where(ep_done, fin_ret, jnp.float32(0.0))
             ep_cnt = ep_cnt + ep_done.astype(jnp.float32)
-            bufs = tuple(b.at[r_idx_grid, s_idx_grid, loc].set(val) for b, val in zip(bufs, trow, strict=True))
+            updated = ~jnp.isnan(learn_m[..., 0])
+            m_sum = m_sum + jnp.nan_to_num(learn_m)
+            u_cnt = u_cnt + updated.astype(jnp.float32)
+            return (ag, ev, ob, rw, dn, tr, ret_sum, ep_cnt, m_sum, u_cnt), None
 
-            ratio_swapped = jnp.any(swapped, axis=1)
-            act_p = jax.lax.cond(
-                jnp.any(ratio_swapped),
-                lambda ap: _swap_ready_ratios(ap, pend_p, ratio_swapped),
-                lambda ap: ap,
-                act_p,
-            )
-
-            ratio_needs_update = jnp.any(rollout_filled, axis=1)
-            upd_keys = jax.vmap(jax.vmap(lambda k: jax.random.fold_in(k, global_step + jnp.int32(1_000_000_000))))(
-                run_keys
-            )
-            ag_l, act_p, pend_p, a_opt, c_opt, bufs, m_sums, u_cnts = jax.lax.cond(
-                jnp.any(ratio_needs_update),
-                lambda c: _update_ready_ratios(c, ratio_needs_update, upd_keys),
-                lambda c: c,
-                (ag_l, act_p, pend_p, a_opt, c_opt, bufs, m_sums, u_cnts),
-            )
-            return (ag_l, act_p, pend_p, a_opt, c_opt, bufs, ess, obs, ret_sum, ep_cnt, m_sums, u_cnts), None
-
-        init_carry = (
-            ags_light0,
-            active_p0,
-            pending_p0,
-            actor_opt0,
-            critic_opt0,
-            bufs0,
-            env_states_in,
-            obs_in,
-            jnp.zeros((num_ratios, num_seeds), dtype=jnp.float32),
-            jnp.zeros((num_ratios, num_seeds), dtype=jnp.float32),
-            jnp.zeros((num_ratios, num_seeds, num_metrics), dtype=jnp.float32),
-            jnp.zeros((num_ratios, num_seeds), dtype=jnp.float32),
+        z_1d = jnp.zeros((num_seeds,), dtype=jnp.float32)
+        z_2d = jnp.zeros((num_seeds, num_metrics), dtype=jnp.float32)
+        (ag_o, ev_o, ob_o, rw_o, dn_o, tr_o, r_sum, e_cnt, m_sum, u_cnt), _ = jax.lax.scan(
+            _body,
+            (ag_r, ev_r, ob_r, rw_r, dn_r, tr_r, z_1d, z_1d, z_2d, z_1d),
+            None,
+            length=logging_frequency,
         )
-        (ag_l, act_p, pend_p, a_opt, c_opt, bufs, ess_out, obs_out, ret_sum, ep_cnt, m_sums, u_cnts), _ = jax.lax.scan(
-            _scan_body, init_carry, jnp.arange(logging_frequency, dtype=jnp.int32)
-        )
-        ags_out = ag_l._set_timer("learn", ag_l.timers["learn"].replace(value=act_p, pending=pend_p)).replace(
-            actor_train_state=ag_l.actor_train_state.replace(opt_state=a_opt),
-            critic_train_state=(
-                None if ag_l.critic_train_state is None else ag_l.critic_train_state.replace(opt_state=c_opt)
-            ),
-            buffer_state=(ag_l.buffer_state[0], ag_l.buffer_state[1], bufs),
-        )
-        mean_return = jnp.where(ep_cnt > 0, ret_sum / jnp.maximum(ep_cnt, 1.0), jnp.nan)
-        mean_metrics = m_sums / jnp.maximum(u_cnts[..., None], 1.0)
-        return ags_out, ess_out, obs_out, mean_return, ep_cnt, mean_metrics
+        mean_ret = jnp.where(e_cnt > 0, r_sum / jnp.maximum(e_cnt, 1.0), jnp.nan)
+        mean_met = m_sum / jnp.maximum(u_cnt[..., None], 1.0)
+        return ag_o, ev_o, ob_o, rw_o, dn_o, tr_o, mean_ret, e_cnt, mean_met
 
-    return _run_bin
+    run_bin = jax.jit(jax.vmap(_scan_one_ratio, axis_name="_ratio"))
+    completed_bins = max(0, experiment._ckpt.latest_checkpoint_step - 1)
+    metric_handles = _open_brg_metric_writers(
+        output_directory,
+        args,
+        spec,
+        variant,
+        learning_sync_ratio,
+        reward_gamma,
+        ratio_configs,
+        resume_max_step=completed_bins * logging_frequency,
+    )
+    t_start = time.perf_counter()
+    try:
+        for bin_step in experiment.steps(num_bins):
+            agents, async_envs, observations, rewards, dones, truncateds, mean_ret, ep_cnt, mean_met = (
+                run_bin(agents, async_envs, observations, rewards, dones, truncateds)
+            )
+            _write_bin_metrics(
+                metric_handles,
+                agent_cls.metric_names,
+                np.asarray(mean_ret),
+                np.asarray(ep_cnt),
+                np.asarray(mean_met),
+                bin_step * logging_frequency,
+                time.perf_counter() - t_start,
+                time.time(),
+            )
+    finally:
+        for handle in metric_handles:
+            handle.close()
+    return output_directory
 
 
 def _truncate_jsonl_after_step(metrics_path: Path, max_step: int) -> None:
@@ -1118,7 +1344,6 @@ def _apply_ready_ratio_updates(
     metric_sums: jax.Array,
     update_count: jax.Array,
     ratio_needs_update: jax.Array,
-    update_keys: jax.Array,
     vmap_deferred_update: Callable[..., Any],
     num_ratios: int,
 ) -> tuple[Any, jax.Array, jax.Array]:
@@ -1129,7 +1354,7 @@ def _apply_ready_ratio_updates(
             def _update_ratio(target: tuple[Any, jax.Array, jax.Array]) -> tuple[Any, jax.Array, jax.Array]:
                 t_ags, t_ms, t_uc = target
                 ag_slice = jax.tree.map(lambda leaf: leaf[r_idx], t_ags)
-                new_slice, upd_m, _ = vmap_deferred_update(ag_slice, update_keys[r_idx])
+                new_slice, upd_m = vmap_deferred_update(ag_slice)
                 t_ags = jax.tree.map(lambda full, upd: full.at[r_idx].set(upd), t_ags, new_slice)
                 t_ms = t_ms.at[r_idx].add(jnp.nan_to_num(upd_m))
                 t_uc = t_uc.at[r_idx].add(jnp.float32(1.0))
@@ -1143,7 +1368,11 @@ def _apply_ready_ratio_updates(
 
 
 def _init_fused_grid(
-    env: Any,
+    raw_env: Any,
+    env_params: Any,
+    action_dim: int,
+    obs_shape: tuple[int, ...],
+    continuous: bool,
     spec: AlgorithmSpec,
     variant: VariantName,
     agent_config: Any,
@@ -1151,15 +1380,23 @@ def _init_fused_grid(
     use_deferred: bool,
     ratio_arrays: dict[str, jax.Array],
     num_seeds: int,
-) -> tuple[Any, Any, jax.Array, jax.Array]:
-    """Initialize all (num_ratios, num_seeds) agent and environment states in one vmapped jit call."""
+) -> tuple[Any, AsyncEnvironment, jax.Array, jax.Array, jax.Array]:
+    """Initialize all (num_ratios, num_seeds) (agent, AsyncEnvironment) pairs in one vmapped jit call."""
     designs = VARIANT_DESIGNS[variant]
     agent_class = spec.base_class
+    array_env_params = None if env_params is None else jax.tree.map(jnp.asarray, env_params)
 
     def _init_one(seed_val, pt, st, at, ut, et):
-        k_reset, k_agent, k_step = jax.random.split(jax.random.key(seed_val), 3)
-        async_env = AsyncEnvironment(env, environment_tick_rate=1, agent_tick_rate=et)
-        initial_obs, env_state = async_env.reset(k_reset)
+        env_rng_key, agent_rng_key = jax.random.split(jax.random.key(seed_val), 2)
+        async_env = AsyncEnvironment(
+            raw_env,
+            env_config=array_env_params,
+            rng_key=env_rng_key,
+            default_action="repeat_last",
+            ticks_per_step=et,
+            step_duration=jnp.int32(0),
+        )
+        initial_obs, async_env = async_env.reset()
         workload = {"perceive": pt, "act": at, "learn": ut}
         if spec.base_ticks[1] > 0:
             workload["decision_time_plan"] = st
@@ -1171,19 +1408,20 @@ def _init_fused_grid(
         }
         if spec.supports_defer_update:
             init_kwargs["defer_update"] = use_deferred
-        agent, _ = agent_class.init(
+        agent = agent_class.init(
             agent_config,
-            env.action_dim,
-            env.observation_shape,
-            k_agent,
-            continuous=env.has_continuous_action_space,
+            action_dim,
+            obs_shape,
+            agent_rng_key,
+            continuous=continuous,
             **init_kwargs,
         )
         return (
             jax.tree.map(jnp.asarray, agent),
-            jax.tree.map(jnp.asarray, env_state),
+            async_env,
             jnp.asarray(initial_obs, dtype=jnp.float32),
-            k_step,
+            jnp.float32(0.0),
+            jnp.int32(0),
         )
 
     def _init_ratio(pt, st, at, ut, et, seeds):
@@ -1223,6 +1461,34 @@ def _register_brg_checkpoints(
         experiment.request_checkpoint()
 
 
+def _resolve_fused_env(
+    args: SweepArgs, spec: AlgorithmSpec, agent_config: Any
+) -> tuple[Any, Any, bool, int, tuple[int, ...], int]:
+    """Return (raw_env, env_params, continuous, action_dim, obs_shape, max_steps_in_episode) for fused vmap."""
+    if args.env_domain == "gymnax":
+        raw_env, env_params = gymnax.make(args.env_name)
+        action_space = raw_env.action_space(env_params)
+        continuous = not hasattr(action_space, "n")
+        action_dim = action_space.shape[0] if continuous else int(action_space.n)
+        return (
+            raw_env,
+            env_params,
+            continuous,
+            action_dim,
+            raw_env.observation_space(env_params).shape,
+            int(env_params.max_steps_in_episode),
+        )
+    wrapped = make_env(resolve_env_config(args), gamma=spec.discount_gamma(agent_config))
+    return (
+        wrapped,
+        None,
+        wrapped.has_continuous_action_space,
+        wrapped.action_dim,
+        wrapped.observation_shape,
+        args.episode_length,
+    )
+
+
 def _run_fused_variant(
     spec: AlgorithmSpec,
     variant: VariantName,
@@ -1235,8 +1501,11 @@ def _run_fused_variant(
     brg_subdir: str = "_brg",
     run_index_offsets: dict[Path, int] | None = None,
 ) -> Path:
-    """Run all ratios x num_seeds fused in one GPU vmap inside BRG Experiment with full checkpointing."""
-    env = make_env(resolve_env_config(args), gamma=spec.discount_gamma(agent_config))
+    """Run all ratios x num_seeds fused in one GPU vmap over (agent, AsyncEnvironment) pairs."""
+    raw_env, env_params, continuous, action_dim, obs_shape, max_steps_in_episode = _resolve_fused_env(
+        args, spec, agent_config
+    )
+
     agent_class = spec.base_class
     reward_gamma = spec.discount_gamma(agent_config) if variant in ("async_smdp", "async_smdp_update_observing") else 1.0
     batch_period = spec.batch_period(agent_config)
@@ -1273,88 +1542,81 @@ def _run_fused_variant(
         use_progress_bar=False,
         ignore_cli=True,
     )
-    run_keys_holder: list[jax.Array] = []
 
     def construct() -> dict[str, Any]:
-        init_agents, init_env_states, init_observations, init_run_keys = _init_fused_grid(
-            env, spec, variant, agent_config, reward_gamma, use_deferred, ratio_arrays, num_seeds
+        init_agents, init_envs, init_observations, init_ep_returns, init_ep_steps = _init_fused_grid(
+            raw_env,
+            env_params,
+            action_dim,
+            obs_shape,
+            continuous,
+            spec,
+            variant,
+            agent_config,
+            reward_gamma,
+            use_deferred,
+            ratio_arrays,
+            num_seeds,
         )
-        run_keys_holder.append(init_run_keys)
-        return dict(agents=init_agents, env_states=init_env_states, observations=init_observations)
+        return dict(
+            agents=init_agents,
+            async_envs=init_envs,
+            observations=init_observations,
+            ep_returns=init_ep_returns,
+            ep_steps=init_ep_steps,
+        )
 
-    agents, env_states, observations = experiment.init_state(construct)
-    run_keys = run_keys_holder[0]
+    agents, async_envs, observations, ep_returns, ep_steps = experiment.init_state(construct)
     _register_brg_checkpoints(experiment)
 
-    use_ppo_fast_scan = use_deferred and (spec.base_class is PPOBase)
-    vmap_deferred_update = jax.vmap(lambda ag, key: ag.run_deferred_update(key))
+    vmap_deferred_update = jax.vmap(lambda ag: ag.run_deferred_update())
 
-    if use_ppo_fast_scan:
-        _run_bin = _build_ppo_fast_bin_runner(
-            env,
-            ratio_arrays,
-            run_keys,
-            batch_period,
-            logging_frequency,
-            num_ratios,
-            num_seeds,
-            num_metrics,
-            vmap_deferred_update,
-        )
-    else:
-        def _step_one_run(agent, env_state, obs, et, step_key):
-            async_env = AsyncEnvironment(env, environment_tick_rate=1, agent_tick_rate=et)
-            return _step_one_env_period_unified(agent, env_state, obs, async_env, batch_period, step_key)
-
-        vmap_step_all = jax.vmap(
-            lambda ag_s, es_s, ob_s, et, key_s: jax.vmap(_step_one_run, in_axes=(0, 0, 0, None, 0))(
-                ag_s, es_s, ob_s, et, key_s
-            ),
-            in_axes=(0, 0, 0, 0, 0),
+    def _step_one_run(agent, cur_async_env, obs, ep_ret, ep_st):
+        return _step_one_env_period_unified(
+            agent, cur_async_env, obs, ep_ret, ep_st, max_steps_in_episode, batch_period
         )
 
-        @jax.jit
-        def _run_bin(agents_in, env_states_in, obs_in, bin_start_step):
-            def _scan_body(carry, local_step):
-                ags, ess, obs, ret_sum, ep_cnt, m_sums, u_cnts = carry
-                global_step = bin_start_step + local_step
-                step_keys = jax.vmap(jax.vmap(lambda k: jax.random.fold_in(k, global_step)))(run_keys)
-                ags, ess, obs, ep_done, ep_ret, learn_m, rollout_filled = vmap_step_all(
-                    ags, ess, obs, ratio_arrays["env_step_ticks"], step_keys
+    vmap_step_all = jax.vmap(jax.vmap(_step_one_run))
+
+    @jax.jit
+    def _run_bin(agents_in, async_envs_in, obs_in, ep_ret_in, ep_steps_in):
+        def _scan_body(carry, _):
+            ags, envs, obs, ep_r, ep_s, ret_sum, ep_cnt, m_sums, u_cnts = carry
+            ags, envs, obs, ep_r, ep_s, ep_done, fin_ret, learn_m, rollout_filled = vmap_step_all(
+                ags, envs, obs, ep_r, ep_s
+            )
+            ret_sum = ret_sum + jnp.where(ep_done, fin_ret, jnp.float32(0.0))
+            ep_cnt = ep_cnt + ep_done.astype(jnp.float32)
+
+            if use_deferred:
+                ratio_needs_update = jnp.any(rollout_filled, axis=1)
+                ags, m_sums, u_cnts = _apply_ready_ratio_updates(
+                    ags, m_sums, u_cnts, ratio_needs_update, vmap_deferred_update, num_ratios
                 )
-                ret_sum = ret_sum + jnp.where(ep_done, ep_ret, jnp.float32(0.0))
-                ep_cnt = ep_cnt + ep_done.astype(jnp.float32)
+            else:
+                has_upd = ~jnp.isnan(learn_m[..., 0])
+                m_sums = m_sums + jnp.nan_to_num(learn_m)
+                u_cnts = u_cnts + has_upd.astype(jnp.float32)
 
-                if use_deferred:
-                    ratio_needs_update = jnp.any(rollout_filled, axis=1)
-                    upd_keys = jax.vmap(jax.vmap(lambda k: jax.random.fold_in(k, global_step + jnp.int32(1_000_000_000))))(
-                        run_keys
-                    )
-                    ags, m_sums, u_cnts = _apply_ready_ratio_updates(
-                        ags, m_sums, u_cnts, ratio_needs_update, upd_keys, vmap_deferred_update, num_ratios
-                    )
-                else:
-                    has_upd = ~jnp.isnan(learn_m[..., 0])
-                    m_sums = m_sums + jnp.nan_to_num(learn_m)
-                    u_cnts = u_cnts + has_upd.astype(jnp.float32)
+            return (ags, envs, obs, ep_r, ep_s, ret_sum, ep_cnt, m_sums, u_cnts), None
 
-                return (ags, ess, obs, ret_sum, ep_cnt, m_sums, u_cnts), None
-
-            init_carry = (
-                agents_in,
-                env_states_in,
-                obs_in,
-                jnp.zeros((num_ratios, num_seeds), dtype=jnp.float32),
-                jnp.zeros((num_ratios, num_seeds), dtype=jnp.float32),
-                jnp.zeros((num_ratios, num_seeds, num_metrics), dtype=jnp.float32),
-                jnp.zeros((num_ratios, num_seeds), dtype=jnp.float32),
-            )
-            (ags_out, ess_out, obs_out, ret_sum, ep_cnt, m_sums, u_cnts), _ = jax.lax.scan(
-                _scan_body, init_carry, jnp.arange(logging_frequency, dtype=jnp.int32)
-            )
-            mean_return = jnp.where(ep_cnt > 0, ret_sum / jnp.maximum(ep_cnt, 1.0), jnp.nan)
-            mean_metrics = m_sums / jnp.maximum(u_cnts[..., None], 1.0)
-            return ags_out, ess_out, obs_out, mean_return, ep_cnt, mean_metrics
+        init_carry = (
+            agents_in,
+            async_envs_in,
+            obs_in,
+            ep_ret_in,
+            ep_steps_in,
+            jnp.zeros((num_ratios, num_seeds), dtype=jnp.float32),
+            jnp.zeros((num_ratios, num_seeds), dtype=jnp.float32),
+            jnp.zeros((num_ratios, num_seeds, num_metrics), dtype=jnp.float32),
+            jnp.zeros((num_ratios, num_seeds), dtype=jnp.float32),
+        )
+        (ags_out, envs_out, obs_out, ep_r_out, ep_s_out, ret_sum, ep_cnt, m_sums, u_cnts), _ = jax.lax.scan(
+            _scan_body, init_carry, jnp.arange(logging_frequency, dtype=jnp.int32)
+        )
+        mean_return = jnp.where(ep_cnt > 0, ret_sum / jnp.maximum(ep_cnt, 1.0), jnp.nan)
+        mean_metrics = m_sums / jnp.maximum(u_cnts[..., None], 1.0)
+        return ags_out, envs_out, obs_out, ep_r_out, ep_s_out, mean_return, ep_cnt, mean_metrics
 
     # BRG names checkpoints by resume_step = last_completed_step + 1 (0 when no checkpoint exists).
     completed_bins = max(0, experiment._ckpt.latest_checkpoint_step - 1)
@@ -1372,9 +1634,8 @@ def _run_fused_variant(
     )
     try:
         for bin_step in experiment.steps(num_bins):
-            bin_idx = bin_step - 1
-            agents, env_states, observations, mean_return, ep_cnt, mean_metrics = _run_bin(
-                agents, env_states, observations, jnp.int32(bin_idx * logging_frequency)
+            agents, async_envs, observations, ep_returns, ep_steps, mean_return, ep_cnt, mean_metrics = _run_bin(
+                agents, async_envs, observations, ep_returns, ep_steps
             )
             ret_np = np.asarray(mean_return)
             step_num = bin_step * logging_frequency
@@ -1521,14 +1782,61 @@ def _run_fused_sweep(
     return outputs
 
 
+def _run_ppo_sweep(
+    spec: AlgorithmSpec,
+    agent_config: dict[str, Any],
+    args: SweepArgs,
+    ratio_schedule: list[dict[str, int]],
+    learning_sync_ratio: float,
+    expected_bins: int,
+) -> dict[VariantName, Path]:
+    """Run all requested PPO variants directly using PPO, SemiMDPPPO, and ObserveUpdatePPO."""
+    sync_cfg = {
+        "perceive_ticks": 0,
+        "search_ticks": 0,
+        "act_ticks": 0,
+        "update_ticks": 0,
+        "env_step_ticks": 1,
+        "ratio_num": 1,
+        "ratio_den": 1,
+    }
+    ppo_outputs: dict[VariantName, Path] = {}
+    for variant in args.variants:
+        variant_dir = _variant_output_dir(args, spec, variant)
+        variant_ratios = [sync_cfg] if variant == "sync" else ratio_schedule
+        if args.resume and _variant_is_complete(variant_dir, len(variant_ratios) * args.num_seeds, expected_bins):
+            ppo_outputs[variant] = variant_dir
+            continue
+        if not args.resume:
+            shutil.rmtree(variant_dir, ignore_errors=True)
+        _run_ppo_variant(spec, variant, agent_config, args, learning_sync_ratio, variant_dir, variant_ratios)
+        ppo_outputs[variant] = variant_dir
+    return ppo_outputs
+
+
+def _ppo_fused_kernel_base_ticks(args: SweepArgs, spec: AlgorithmSpec, agent_config: dict[str, Any]) -> tuple[int, int, int, int]:
+    """Derive PPO (perceive, 0, act, update) base ticks directly from XLA fused kernel counts."""
+    _raw_env, _env_params, _continuous, action_dim, obs_shape, _max_steps = _resolve_fused_env(
+        args, spec, agent_config
+    )
+    sample_obs = jnp.zeros(obs_shape, dtype=jnp.float32)
+    sample_agent = PPO.init(action_dim, sample_obs, jax.random.key(0), **agent_config)
+    delays, _ = sample_agent.estimate_delays(sample_obs)
+    return (delays["perceive_ticks"], 0, delays["act_ticks"], delays["learn_ticks"])
+
+
 def run_algorithm_sweep(args: SweepArgs) -> dict[VariantName, Path]:
     """Run the requested variants for args.algorithm on Gymnax or Brax MuJoCo."""
     spec = ALGORITHM_SPECS[args.algorithm]
     agent_config = spec.build_config(args)
-    ratio_schedule, learning_sync_ratio = build_speed_ratio_schedule(spec.base_ticks)
+    base_ticks = _ppo_fused_kernel_base_ticks(args, spec, agent_config) if args.algorithm == "ppo" else spec.base_ticks
+    ratio_schedule, learning_sync_ratio = build_speed_ratio_schedule(base_ticks)
     logging_frequency = max(1, args.total_env_steps // args.num_eval_bins)
     expected_bins = args.total_env_steps // logging_frequency
-    if args.env_domain != "gymnax" or args.env_name != "CartPole-v1":
+    if args.algorithm == "ppo":
+        return _run_ppo_sweep(spec, agent_config, args, ratio_schedule, learning_sync_ratio, expected_bins)
+
+    if args.group_index is None and args.group_slice is None:
         return _run_fused_sweep(spec, agent_config, args, ratio_schedule, learning_sync_ratio, expected_bins)
 
     batch_period = spec.batch_period(agent_config)

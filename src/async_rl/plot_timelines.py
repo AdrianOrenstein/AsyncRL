@@ -4,15 +4,10 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
 
-import gymnax
 import jax
 import jax.numpy as jnp
-import matplotlib
-import numpy as np
-import tyro
-
-matplotlib.use("Agg")
 import matplotlib.pyplot as plt
+import numpy as np
 from matplotlib.patches import FancyArrowPatch, FancyBboxPatch
 
 from async_rl.async_environment import AsyncEnvironment
@@ -98,75 +93,70 @@ class _PanelData:
     perceive_theta: np.ndarray | None = None
     search_theta: np.ndarray | None = None
     act_theta: np.ndarray | None = None
+    agent_step_theta: np.ndarray | None = None
     update_done_ticks: tuple[int, ...] = ()
     weight_swap_ticks: tuple[int, ...] = ()
     agent_step_spans: tuple[tuple[int, int], ...] = ()
     agent_step_label: str = "Agent Step"
     policy_label: str = "Policy"
     learner_label: str = "Learner"
+    step_indexed_axis: bool = False
+    show_all_ticks: bool = False
+    bottom_label: str | None = None
 
 
-def _load_ppo_config(args: TimelinePlotArgs) -> Any:
-    """Build a compact PPO config for timeline recording."""
-    from algs.ppo import PPOConfig
-
-    return PPOConfig(rollout_steps=args.rollout_steps, num_mini_batch=1)
+def _load_ppo_config(args: TimelinePlotArgs) -> dict[str, Any]:
+    """Build compact PPO keyword arguments for timeline recording."""
+    return {"rollout_steps": args.rollout_steps, "num_mini_batch": 1}
 
 
 def record_sim_trace(
     initial_agent: Any,
     async_env: AsyncEnvironment,
-    env_params: Any,
+    env_params: Any = None,
     num_ticks: int = 60,
     seed: int = 0,
 ) -> dict[str, np.ndarray]:
-    """Record per-tick new_observation and every timer's active/discarded traces from agent.schedule on GPU."""
-    reset_key, agent_key, step_key = jax.random.split(jax.random.key(seed), 3)
-    initial_observation, initial_environment_state = async_env.reset(reset_key, env_params)
-    initial_info = {"new_observation": jnp.bool_(True), "truncated": jnp.bool_(False)}
+    """Record per-tick obs_ready and every timer's active/discarded traces from agent.schedule on GPU."""
+    seeded_env = async_env if env_params is None else async_env.replace(env_config=env_params)
+    initial_observation, initial_env = seeded_env.reset(jax.random.key(seed))
+    initial_info = {"obs_ready": jnp.bool_(True), "truncated": jnp.bool_(False)}
     timer_names = tuple(initial_agent.timers.keys())
 
-    def _step_tick(carry, tick_index):
-        agent, environment_state, obs, rew, done_flag, cur_info, rng = carry
-        agent, action, _, rng = agent.step(obs, rew, done_flag, cur_info, rng)
-        next_observation, environment_state, reward, done, info = async_env.step(
-            jax.random.fold_in(step_key, tick_index),
-            environment_state,
-            action,
-            env_params,
-        )
-        next_info = {"new_observation": jnp.bool_(info["new_observation"]), "truncated": jnp.bool_(False)}
+    def _step_tick(carry, _):
+        agent, env_curr, obs, rew, done_flag, cur_info = carry
+        agent, action, _ = agent.step(obs, rew, done_flag, cur_info)
+        next_observation, env_curr, reward, done, info = env_curr.step(action)
+        next_info = {"obs_ready": jnp.bool_(info["obs_ready"]), "truncated": jnp.bool_(False)}
         active_flags = tuple(agent.timers[name].active for name in timer_names)
         discarded_flags = tuple(agent.timers[name].discarded for name in timer_names)
         return (
             agent,
-            environment_state,
+            env_curr,
             jnp.asarray(next_observation, dtype=jnp.float32),
             jnp.float32(reward),
             jnp.bool_(done),
             next_info,
-            rng,
         ), (
-            cur_info["new_observation"],
+            cur_info["obs_ready"],
             active_flags,
             discarded_flags,
         )
 
-    _, (new_observation, active_traces, discarded_traces) = jax.jit(
+    _, (obs_ready, active_traces, discarded_traces) = jax.jit(
         lambda init_carry: jax.lax.scan(_step_tick, init_carry, jnp.arange(num_ticks))
     )(
         (
             initial_agent,
-            initial_environment_state,
+            initial_env,
             jnp.asarray(initial_observation, dtype=jnp.float32),
             jnp.float32(0.0),
             jnp.bool_(False),
             initial_info,
-            agent_key,
         )
     )
 
-    result: dict[str, np.ndarray] = {"new_observation": np.asarray(new_observation, dtype=bool)}
+    result: dict[str, np.ndarray] = {"obs_ready": np.asarray(obs_ready, dtype=bool)}
     for name, active_arr, discarded_arr in zip(timer_names, active_traces, discarded_traces, strict=True):
         result[f"{name}_active"] = np.asarray(active_arr, dtype=bool)
         result[f"{name}_discarded"] = np.asarray(discarded_arr, dtype=bool)
@@ -185,12 +175,51 @@ def _record_single_model(
     update_ticks_override: int | None = None,
 ) -> dict[str, np.ndarray]:
     """Execute one deterministic JAX rollout of base_class on GPU and return per-tick traces."""
+    import gymnax
+
     raw_env, env_params = gymnax.make("CartPole-v1")
-    async_env = AsyncEnvironment(raw_env, environment_tick_rate=1, agent_tick_rate=args.env_step_rate)
-    initial_observation, _ = async_env.reset(jax.random.key(0), env_params)
+    async_env = AsyncEnvironment(raw_env, env_config=env_params, default_action=0, ticks_per_step=args.env_step_rate)
+    initial_observation, _ = async_env.reset(jax.random.key(0))
     update_cost = args.update_ticks if update_ticks_override is None else update_ticks_override
 
-    if args.algorithm in ("ppo", "qrc"):
+    if args.algorithm == "ppo":
+        from algs.ppo import SemiMDPPPO
+
+        ppo_agent = SemiMDPPPO.init(
+            2,
+            initial_observation,
+            jax.random.key(1),
+            perceive_ticks=args.perceive_ticks,
+            act_ticks=args.act_ticks,
+            learn_ticks=update_cost,
+            **agent_config,
+        )
+        obs_cur, env_cur = async_env.reset(jax.random.key(0))
+        ppo_agent, act_cur, _ = ppo_agent.step(obs_cur)
+        obs_ready_list, p_list, a_list, l_list = [], [], [], []
+        rew_cur, done_cur, ready_cur = jnp.float32(0.0), jnp.bool_(False), jnp.bool_(True)
+        for _ in range(args.num_ticks):
+            obs_ready_list.append(bool(ready_cur))
+            ppo_agent, act_cur, step_meta = ppo_agent.step(
+                obs_cur, rew_cur, done_cur, {"obs_ready": ready_cur, "truncated": jnp.bool_(False)}
+            )
+            tl = step_meta["timeline"]
+            p_list.append(bool(tl["perceive"]["active"]))
+            a_list.append(bool(tl["act"]["active"]))
+            l_list.append(bool(tl["learn"]["active"]))
+            obs_cur, env_cur, rew_cur, done_cur, env_info = env_cur.step(act_cur)
+            ready_cur = jnp.bool_(env_info["obs_ready"])
+        zeros = np.zeros(args.num_ticks, dtype=bool)
+        return {
+            "obs_ready": np.asarray(obs_ready_list, dtype=bool),
+            "ran_perceive": np.asarray(p_list, dtype=bool),
+            "ran_search": zeros,
+            "ran_act": np.asarray(a_list, dtype=bool),
+            "ran_update": np.asarray(l_list, dtype=bool),
+            "discarded": zeros,
+        }
+
+    if args.algorithm == "qrc":
         workload = {"perceive": args.perceive_ticks, "act": args.act_ticks, "learn": update_cost}
     elif args.algorithm == "treeqn":
         workload = {
@@ -203,7 +232,7 @@ def _record_single_model(
         raise ValueError(f"Unsupported algorithm: {args.algorithm!r}")
     update_key = "learn"
 
-    initial_agent, _ = base_class.init(
+    initial_agent = base_class.init(
         agent_config,
         2,
         initial_observation.shape,
@@ -215,7 +244,7 @@ def _record_single_model(
     raw_trace = record_sim_trace(initial_agent, async_env, env_params, num_ticks=args.num_ticks, seed=0)
     zeros = np.zeros(args.num_ticks, dtype=bool)
     return {
-        "new_observation": raw_trace["new_observation"],
+        "obs_ready": raw_trace["obs_ready"],
         "ran_perceive": raw_trace["perceive_active"],
         "ran_search": raw_trace.get("decision_time_plan_active", zeros),
         "ran_act": raw_trace["act_active"],
@@ -236,10 +265,10 @@ def _algorithm_models(args: TimelinePlotArgs) -> tuple[Any, dict[str, tuple[type
     )
 
     if args.algorithm == "ppo":
-        from algs.ppo import PPOBase
+        from algs.ppo import SemiMDPPPO
 
         config: Any = _load_ppo_config(args)
-        base_cls: type[Any] = PPOBase
+        base_cls: type[Any] = SemiMDPPPO
     elif args.algorithm == "treeqn":
         from algs.treeqn import TreeQNBase, TreeQNConfig
 
@@ -534,10 +563,16 @@ def _draw_lanes(
         )
     )
 
-    for boundary in boundary_ticks:
+    axis_ticks = (
+        tuple(range(int(boundary_ticks[0]), int(boundary_ticks[-1]) + 1))
+        if panel.show_all_ticks and len(boundary_ticks) >= 2
+        else boundary_ticks
+    )
+    for tick_idx, boundary in enumerate(axis_ticks):
         boundary_x = tick_to_x(float(boundary))
         axes.plot([boundary_x, boundary_x], [axis_y - 0.035, axis_y + 0.035], color=palette.ink, linewidth=0.85)
-        axes.text(boundary_x, axis_y - 0.055, f"{int(boundary)}", ha="center", va="top", fontsize=7.4, color=palette.ink)
+        tick_text = f"{tick_idx}" if panel.step_indexed_axis else f"{int(boundary)}"
+        axes.text(boundary_x, axis_y - 0.055, tick_text, ha="center", va="top", fontsize=7.4, color=palette.ink)
         axes.plot(
             [boundary_x, boundary_x],
             [axis_y + 0.04, learner_y + box_height + 0.03],
@@ -724,7 +759,7 @@ def _infer_annotation_mode(
         len(update_runs) >= 2
         and not overlaps
         and update_ticks is not None
-        and any((end - start) < update_ticks for start, end in update_runs)
+        and any((end - start) < update_ticks for start, end in update_runs[:-1])
     ):
         return "resumed"
     return "none"
@@ -850,14 +885,16 @@ def _draw_theta_overlay(
 ) -> None:
     """Draw parameter version theta labels on Policy boxes and weight-transfer arrows from Learner."""
     num_ticks = len(panel.new_observation)
-    for mask, theta_trace in (
-        (panel.ran_perceive, panel.perceive_theta),
-        (panel.ran_search, panel.search_theta),
-        (panel.ran_act, panel.act_theta),
-    ):
+    span_groups = (
+        (_runs_from_mask(panel.ran_perceive), panel.perceive_theta),
+        (_runs_from_mask(panel.ran_search), panel.search_theta),
+        (_runs_from_mask(panel.ran_act), panel.act_theta),
+        (panel.agent_step_spans, panel.agent_step_theta),
+    )
+    for spans, theta_trace in span_groups:
         if theta_trace is None:
             continue
-        for start, end in _runs_from_mask(mask):
+        for start, end in spans:
             if end <= display_start_tick or start >= num_ticks - 1:
                 continue
             version = int(theta_trace[start])
@@ -963,10 +1000,17 @@ def _draw_env_steps(
     """Draw environment Step boxes and vertical observation arrows."""
     for observation_index, boundary in visible_boundary_indices:
         step_left, step_right = tick_to_x(float(boundary - step_duration)), tick_to_x(float(boundary))
+        is_final_idle_boundary = (
+            boundary == len(panel.new_observation) - 1
+            and not bool(panel.ran_update[boundary])
+            and not bool(panel.ran_act[boundary])
+            and not bool(panel.ran_search[boundary])
+        )
         observed = (
             bool(panel.ran_perceive[boundary])
             or (boundary in update_starts)
             or (boundary in agent_step_starts)
+            or is_final_idle_boundary
         )
         edge, fill, text_color = (
             (palette.rust, palette.rust_fill, palette.ink)
@@ -1031,11 +1075,12 @@ def _draw_panel(
     ]
     boundary_ticks = np.asarray([boundary for _, boundary in visible_boundary_indices], dtype=int)
     env_step_intervals = [(int(b - step_duration), int(b)) for b in boundary_ticks]
-    bottom_label = (
-        f"Ticks (Environment step rate is {env_step_rate} and step duration is {step_duration})"
-        if panel.show_bottom_label
-        else None
-    )
+    if not panel.show_bottom_label:
+        bottom_label = None
+    elif panel.bottom_label is not None:
+        bottom_label = panel.bottom_label
+    else:
+        bottom_label = f"Ticks (Environment step rate is {env_step_rate} and step duration is {step_duration})"
     _draw_lanes(axes, panel, geometry, boundary_ticks, tick_to_x, lane_left, lane_right, bottom_label, palette)
 
     box_height = geometry["box_height"]
@@ -1119,7 +1164,7 @@ def _draw_panel(
     )
     if panel.show_theta:
         policy_active = panel.ran_perceive | panel.ran_search | panel.ran_act
-        policy_intervals = _runs_from_mask(policy_active)
+        policy_intervals = sorted([*_runs_from_mask(policy_active), *panel.agent_step_spans])
         _draw_theta_overlay(
             axes, panel, display_start_tick, tick_to_x, policy_y, learner_y, box_height, policy_intervals, palette
         )
@@ -1168,9 +1213,9 @@ def render_timelines_from_disk(args: TimelinePlotArgs, trace_path: Path) -> tupl
             # Place updates on a second row automatically whenever active ticks overlap inference.
             overlaps = bool(np.any((ran_perceive | ran_search | ran_act) & ran_update))
             new_obs_key = (
-                f"{model_name}_new_observation"
-                if f"{model_name}_new_observation" in data
-                else f"{model_name}_obs_ready"
+                f"{model_name}_obs_ready"
+                if f"{model_name}_obs_ready" in data
+                else f"{model_name}_new_observation"
             )
             panels.append(
                 _PanelData(
@@ -1271,7 +1316,7 @@ def plot_sim_timeline(
 
     panel = _PanelData(
         title=title,
-        new_observation=trace["new_observation"],
+        new_observation=trace["obs_ready"],
         ran_perceive=ran_perceive,
         ran_search=ran_search,
         ran_act=ran_act,
@@ -1286,47 +1331,112 @@ def plot_sim_timeline(
     height = _panel_geometry(overlaps, annotation_mode, True)["top_limit"]
     figure, axes = plt.subplots(1, 1, figsize=(width_inches, height))
     figure.subplots_adjust(left=0.0, right=1.0, top=1.0, bottom=0.0)
-    _draw_panel(axes, panel, int(async_env.agent_tick_rate), step_duration, update_ticks, 0, width_inches, palette)
+    _draw_panel(axes, panel, int(async_env.ticks_per_step), step_duration, update_ticks, 0, width_inches, palette)
     output_path.parent.mkdir(parents=True, exist_ok=True)
     figure.savefig(output_path, bbox_inches="tight", pad_inches=0.04)
     plt.close(figure)
     return output_path
 
 
+def _unpack_process_entry(entry: Any) -> tuple[Any, dict[str, int], int | None]:
+    """Extract (active_spec, input_ticks, output_tick) from a process specification or provenance dict."""
+    if isinstance(entry, dict) and "active" in entry:
+        raw_inputs = entry.get("inputs")
+        if isinstance(raw_inputs, dict):
+            parsed_inputs = {str(k): int(v) for k, v in raw_inputs.items() if v is not None and int(v) >= 0}
+        elif raw_inputs is not None and int(raw_inputs) >= 0:
+            parsed_inputs = {"input": int(raw_inputs)}
+        else:
+            parsed_inputs = {}
+        raw_output = entry.get("output")
+        parsed_output = int(raw_output) if (raw_output is not None and int(raw_output) >= 0) else None
+        return entry["active"], parsed_inputs, parsed_output
+    return entry, {}, None
+
+
 def _process_active_at(spec: Any, offset: int) -> bool:
-    """Return whether a process entry (bool, (start, end), or range) is active at offset."""
-    if isinstance(spec, range):
-        return offset in spec
-    if isinstance(spec, (tuple, list)) and len(spec) == 2:
-        return int(spec[0]) <= offset < int(spec[1])
-    return bool(spec)
+    """Return whether a process entry (bool, (start, end), range, or provenance dict) is active at offset."""
+    active_spec, _, _ = _unpack_process_entry(spec)
+    if isinstance(active_spec, range):
+        return offset in active_spec
+    if isinstance(active_spec, (tuple, list)) and len(active_spec) == 2:
+        return int(active_spec[0]) <= offset < int(active_spec[1])
+    return bool(active_spec)
 
 
 class Timeline:
-    """Callable per-tick timeline recorder and vector figure plotter for AsyncEnvironment loops."""
+    """Environment wrapper and callable per-tick recorder for AsyncEnvironment execution timelines."""
 
     def __init__(
         self,
+        env: Any = None,
+        *,
         title: str = "",
         env_step_rate: int | None = None,
-        step_duration: int = 1,
+        step_duration: int | None = None,
         show_theta: bool = False,
         policy_label: str = "Policy",
         learner_label: str = "Learner",
         update_label: str | None = None,
         agent_step_label: str = "Agent Step",
+        step_indexed_axis: bool = False,
+        show_all_ticks: bool = False,
+        bottom_label: str | None = None,
     ) -> None:
-        """Initialize an empty timeline recorder."""
-        self.title = title
+        """Initialize a timeline recorder, optionally wrapping an environment with reset and step methods.
+
+        Args:
+            env: Optional environment object to wrap, or a title string for standalone recording.
+            title: Bold panel title drawn above the timeline.
+            env_step_rate: Ticks between environment steps (read from wrapped env when None).
+            step_duration: Visual tick width of each Step box (read from wrapped env when None).
+            show_theta: Toggle parameter version labels and weight transfer arrows.
+            policy_label: Row label for inference when updates overlap inference.
+            learner_label: Row label for updates when updates overlap inference.
+            update_label: Explicit label for update boxes (inferred when None).
+            agent_step_label: Label for combined agent_step boxes.
+            step_indexed_axis: Label axis ticks by observation index instead of tick number.
+            show_all_ticks: Show every integer tick on the x-axis.
+            bottom_label: Optional custom x-axis caption.
+
+        Raises:
+            TypeError: If env is not None, a string, or an object with reset and step methods.
+            ValueError: If a title string is passed both positionally and via the title keyword.
+        """
+        wrapped_env: Any = None
+        resolved_title = title
+        if isinstance(env, str):
+            if resolved_title:
+                raise ValueError("Provide title either positionally or as a keyword argument, not both.")
+            resolved_title = env
+        elif env is not None:
+            if not (hasattr(env, "step") and hasattr(env, "reset")):
+                raise TypeError("Timeline env argument must define reset and step methods.")
+            wrapped_env = env._env if (isinstance(env, Timeline) and env._env is not None) else env
+
+        if wrapped_env is not None:
+            if env_step_rate is None and hasattr(wrapped_env, "ticks_per_step"):
+                env_step_rate = int(wrapped_env.ticks_per_step)
+            if step_duration is None and hasattr(wrapped_env, "step_duration"):
+                step_duration = int(wrapped_env.step_duration)
+
+        self._env = wrapped_env
+        self.title = resolved_title
         self.env_step_rate = env_step_rate
-        self.step_duration = step_duration
+        self.step_duration = 1 if step_duration is None else int(step_duration)
         self.show_theta = show_theta
         self.policy_label = policy_label
         self.learner_label = learner_label
         self.update_label = update_label
-        self._inferred_update_label = "Update"
         self.agent_step_label = agent_step_label
+        self.step_indexed_axis = step_indexed_axis
+        self.show_all_ticks = show_all_ticks
+        self.bottom_label = bottom_label
 
+        self._reset_recording()
+
+    def _reset_recording(self) -> None:
+        self._inferred_update_label = "Update"
         self._new_observation: list[bool] = [True]
         self._perceive: list[bool] = []
         self._search: list[bool] = []
@@ -1336,15 +1446,192 @@ class Timeline:
         self._perceive_theta: list[int] = []
         self._search_theta: list[int] = []
         self._act_theta: list[int] = []
+        self._agent_step_theta: list[int] = []
         self._agent_step_spans: list[tuple[int, int]] = []
         self._update_done_ticks: list[int] = []
         self._weight_swap_ticks: list[int] = []
+        self._weight_tick_to_version: dict[int, int] = {}
+        self.process_inputs: dict[str, list[dict[str, int]]] = {}
+        self.process_outputs: dict[str, list[int | None]] = {}
+        self._pending_record: (
+            tuple[
+                dict[str, Any],
+                dict[str, int] | None,
+                dict[str, dict[str, int] | int] | None,
+                dict[str, int] | None,
+                bool | dict[str, Any],
+                dict[str, int] | None,
+            ]
+            | None
+        ) = None
         self._tick: int = 0
+
+    def __getattr__(self, name: str) -> Any:
+        """Delegate unknown attribute lookups to the wrapped environment."""
+        wrapped_env = self.__dict__.get("_env")
+        if wrapped_env is not None:
+            return getattr(wrapped_env, name)
+        raise AttributeError(f"{type(self).__name__!r} object has no attribute {name!r}")
+
+    def reset(self, *args: Any, **kwargs: Any) -> tuple[Any, Timeline]:
+        """Reset recorded timeline buffers, delegate reset to the wrapped environment, and return (obs, self).
+
+        Args:
+            *args: Positional arguments forwarded to the wrapped environment reset.
+            **kwargs: Keyword arguments forwarded to the wrapped environment reset.
+
+        Raises:
+            RuntimeError: If Timeline does not wrap an environment.
+
+        Returns:
+            Tuple of initial observation and this Timeline wrapper.
+        """
+        if self._env is None:
+            raise RuntimeError("Timeline.reset requires wrapping an environment via Timeline(env).")
+        self._reset_recording()
+        observation, self._env = self._env.reset(*args, **kwargs)
+        return observation, self
+
+    def timeline_record(
+        self,
+        processes: dict[str, Any],
+        weights: dict[str, int] | None = None,
+        *,
+        inputs: dict[str, dict[str, int] | int] | None = None,
+        outputs: dict[str, int] | None = None,
+        discarded: bool | dict[str, Any] = False,
+        theta: dict[str, int] | None = None,
+    ) -> None:
+        """Queue active process flags and input/output creation ticks for the next step call.
+
+        Args:
+            processes: Mapping from process names to active flags, tick ranges, or {active, inputs, output} dicts.
+            weights: Optional mapping from process names to weight-creation tick numbers.
+            inputs: Optional mapping from process names to input-creation tick numbers (int or dict of named inputs).
+            outputs: Optional mapping from process names to output-creation tick numbers.
+            discarded: Whether an update was discarded on this tick.
+            theta: Optional explicit parameter version indices per process.
+        """
+        if weights is not None:
+            self.show_theta = True
+        self._pending_record = (processes, weights, inputs, outputs, discarded, theta)
+
+    def _resolve_weights_to_theta(
+        self,
+        weights: dict[str, int] | None,
+        theta: dict[str, int] | None,
+        *,
+        enable_overlay: bool = True,
+    ) -> dict[str, int] | None:
+        """Map weight-creation ticks to sequential theta versions and log new weight updates."""
+        if weights is None:
+            return theta
+        if enable_overlay:
+            self.show_theta = True
+        mapped_theta: dict[str, int] = {} if theta is None else dict(theta)
+        for process_name, raw_weight_tick in weights.items():
+            if raw_weight_tick is None:
+                continue
+            weight_tick = int(raw_weight_tick)
+            if weight_tick not in self._weight_tick_to_version:
+                version_index = len(self._weight_tick_to_version)
+                self._weight_tick_to_version[weight_tick] = version_index
+                if version_index > 0:
+                    self.record_weight_update(weight_tick, weight_tick)
+            mapped_theta[process_name] = self._weight_tick_to_version[weight_tick]
+        return mapped_theta or None
+
+    def step(
+        self,
+        action: Any = None,
+        dt: int | jax.Array = 1,
+    ) -> tuple[Any, Timeline, Any, Any, dict[str, Any]]:
+        """Advance the wrapped environment by dt ticks and log the queued timeline record.
+
+        Args:
+            action: Action forwarded to the wrapped environment.
+            dt: Number of ticks to advance the wrapped environment.
+
+        Raises:
+            RuntimeError: If Timeline does not wrap an environment.
+
+        Returns:
+            Tuple of observation, this Timeline wrapper, reward, done flag, and info dict.
+        """
+        if self._env is None:
+            raise RuntimeError("Timeline.step requires wrapping an environment via Timeline(env).")
+        observation, self._env, reward, done, info = self._env.step(action, dt=dt)
+        if self._pending_record is None:
+            processes: dict[str, Any] = {}
+            weights: dict[str, int] | None = None
+            inputs: dict[str, dict[str, int] | int] | None = None
+            outputs: dict[str, int] | None = None
+            discarded: bool | dict[str, Any] = False
+            theta: dict[str, int] | None = None
+        else:
+            processes, weights, inputs, outputs, discarded, theta = self._pending_record
+            self._pending_record = None
+
+        mapped_theta = self._resolve_weights_to_theta(weights, theta)
+        self(
+            processes,
+            dt=int(dt),
+            info=info,
+            inputs=inputs,
+            outputs=outputs,
+            discarded=discarded,
+            theta=mapped_theta,
+        )
+        return observation, self, reward, done, info
 
     def record_weight_update(self, done_tick: int, swap_tick: int) -> None:
         """Record a completed background update and the tick its weights are applied."""
         self._update_done_ticks.append(int(done_tick))
         self._weight_swap_ticks.append(int(swap_tick))
+
+    def _record_process_provenance(
+        self,
+        processes: dict[str, Any],
+        span: int,
+        inputs: dict[str, dict[str, int] | int] | None,
+        outputs: dict[str, int] | None,
+        theta: dict[str, int] | None,
+    ) -> dict[str, int] | None:
+        """Record per-tick input and output creation ticks and map weight provenance to theta versions."""
+        extracted_weights: dict[str, int] = {}
+        for proc_name, entry in processes.items():
+            _, entry_inputs, entry_output = _unpack_process_entry(entry)
+            merged_inputs = dict(entry_inputs)
+            raw_in = None if inputs is None else inputs.get(proc_name)
+            if isinstance(raw_in, dict):
+                merged_inputs.update({str(k): int(v) for k, v in raw_in.items() if v is not None and int(v) >= 0})
+            elif raw_in is not None and int(raw_in) >= 0:
+                merged_inputs["input"] = int(raw_in)
+
+            raw_out = None if outputs is None else outputs.get(proc_name)
+            resolved_output = int(raw_out) if (raw_out is not None and int(raw_out) >= 0) else entry_output
+            if "weights" in merged_inputs:
+                extracted_weights[proc_name] = merged_inputs["weights"]
+            if (
+                proc_name in ("learn", "update", "background_plan")
+                and resolved_output is not None
+                and resolved_output not in self._weight_tick_to_version
+            ):
+                if not self._weight_tick_to_version:
+                    self._weight_tick_to_version[0] = 0
+                self._weight_tick_to_version[resolved_output] = len(self._weight_tick_to_version)
+                self.record_weight_update(resolved_output, resolved_output)
+
+            in_hist = self.process_inputs.setdefault(proc_name, [])
+            out_hist = self.process_outputs.setdefault(proc_name, [])
+            for offset in range(span):
+                active_now = _process_active_at(entry, offset)
+                in_hist.append(dict(merged_inputs) if active_now else {})
+                out_hist.append(resolved_output if (active_now and offset == span - 1) else None)
+
+        if extracted_weights:
+            return self._resolve_weights_to_theta(extracted_weights, theta, enable_overlay=False)
+        return theta
 
     def __call__(
         self,
@@ -1352,21 +1639,28 @@ class Timeline:
         *,
         dt: int | Any = 1,
         info: dict[str, Any] | None = None,
+        inputs: dict[str, dict[str, int] | int] | None = None,
+        outputs: dict[str, int] | None = None,
         discarded: bool | dict[str, Any] = False,
         theta: dict[str, int] | None = None,
     ) -> None:
-        """Record active process booleans or relative (start, end) ranges over dt ticks."""
+        """Record active process booleans, relative (start, end) ranges, and input/output creation ticks over dt ticks."""
         span = max(1, int(dt))
         start_tick = self._tick
         end_tick = start_tick + span
+        theta = self._record_process_provenance(processes, span, inputs, outputs, theta)
 
-        perceive_spec = processes.get("perceive", processes.get("perception", False))
-        search_spec = processes.get("search", processes.get("decision_time_plan", processes.get("planning", False)))
-        act_spec = processes.get("act", processes.get("acting", False))
+        perceive_spec, _, _ = _unpack_process_entry(processes.get("perceive", processes.get("perception", False)))
+        search_spec, _, _ = _unpack_process_entry(
+            processes.get("search", processes.get("decision_time_plan", processes.get("planning", False)))
+        )
+        act_spec, _, _ = _unpack_process_entry(processes.get("act", processes.get("acting", False)))
         if "learn" in processes and "update" not in processes and "background_plan" not in processes:
             self._inferred_update_label = "Learn"
-        update_spec = processes.get("update", processes.get("background_plan", processes.get("learn", False)))
-        agent_step_spec = processes.get("agent_step", False)
+        update_spec, _, _ = _unpack_process_entry(
+            processes.get("update", processes.get("background_plan", processes.get("learn", False)))
+        )
+        agent_step_spec, _, _ = _unpack_process_entry(processes.get("agent_step", False))
         discard_on = (
             any(bool(flag) for flag in discarded.values()) if isinstance(discarded, dict) else bool(discarded)
         )
@@ -1381,12 +1675,14 @@ class Timeline:
         p_theta = int(theta["perceive"]) if (theta and "perceive" in theta) else -1
         s_theta = int(theta["search"]) if (theta and "search" in theta) else -1
         a_theta = int(theta["act"]) if (theta and "act" in theta) else -1
+        step_theta = int(theta["agent_step"]) if (theta and "agent_step" in theta) else -1
 
         for offset in range(span):
             perceive_on = _process_active_at(perceive_spec, offset)
             search_on = _process_active_at(search_spec, offset)
             act_on = _process_active_at(act_spec, offset)
             update_on = _process_active_at(update_spec, offset)
+            agent_step_on = _process_active_at(agent_step_spec, offset)
             self._perceive.append(perceive_on)
             self._search.append(search_on)
             self._act.append(act_on)
@@ -1395,8 +1691,9 @@ class Timeline:
             self._perceive_theta.append(p_theta if perceive_on else -1)
             self._search_theta.append(s_theta if search_on else -1)
             self._act_theta.append(a_theta if act_on else -1)
+            self._agent_step_theta.append(step_theta if agent_step_on else -1)
             is_boundary = (
-                bool(info.get("new_observation", False)) if (info is not None and offset == span - 1) else False
+                bool(info.get("obs_ready", False)) if (info is not None and offset == span - 1) else False
             )
             self._new_observation.append(is_boundary)
 
@@ -1471,12 +1768,16 @@ class Timeline:
             perceive_theta=np.asarray([*self._perceive_theta, -1], dtype=int) if eff_show_theta else None,
             search_theta=np.asarray([*self._search_theta, -1], dtype=int) if eff_show_theta else None,
             act_theta=np.asarray([*self._act_theta, -1], dtype=int) if eff_show_theta else None,
+            agent_step_theta=np.asarray([*self._agent_step_theta, -1], dtype=int) if eff_show_theta else None,
             update_done_ticks=tuple(self._update_done_ticks),
             weight_swap_ticks=tuple(self._weight_swap_ticks),
             agent_step_spans=tuple(self._agent_step_spans),
             agent_step_label=self.agent_step_label,
             policy_label=self.policy_label,
             learner_label=self.learner_label,
+            step_indexed_axis=self.step_indexed_axis,
+            show_all_ticks=self.show_all_ticks,
+            bottom_label=self.bottom_label,
         )
         eff_update_ticks = int(ran_update.sum()) if update_ticks is None else int(update_ticks)
         geom = _panel_geometry(overlaps, eff_mode, show_bottom_label, eff_show_theta)
@@ -1506,6 +1807,8 @@ def main(args: TimelinePlotArgs | None = None) -> None:
     Args:
         args: Optional parsed TimelinePlotArgs (parsed from CLI when None).
     """
+    import tyro
+
     parsed_args = tyro.cli(TimelinePlotArgs) if args is None else args
     trace_path = parsed_args.output_dir / f"{_output_prefix(parsed_args.algorithm)}execution_traces.npz"
     if parsed_args.record or not _traces_match_args(trace_path, parsed_args):

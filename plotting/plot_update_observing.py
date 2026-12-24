@@ -67,6 +67,15 @@ class Args:
     # Number of bootstrap resamples for 95% confidence intervals.
     bootstrap_resamples: int = 1_000
 
+    # Include the fourth update-observing variant alongside Sync, Async, and Semi-MDP.
+    include_observe_update: bool = True
+
+    # Optional custom filename stem overriding update_observing_{algorithm}.
+    output_stem: str | None = None
+
+    # Optional PNG preview path for visual inspection.
+    preview_png: Path | None = None
+
 
 def _format_magnitude(value: float, _pos: int) -> str:
     """Format axis tick values without scientific notation (e.g. 1K, 2.5K, 1M)."""
@@ -150,9 +159,10 @@ def _load_brg_variant(variant_dir: Path) -> tuple[dict[float, np.ndarray], float
     return by_ratio, learning_sync_ratio
 
 
-def _has_complete_seeds(alg_dir: Path, min_seeds: int) -> bool:
-    """Verify all four variants exist under alg_dir with at least min_seeds completed runs per ratio."""
-    for variant in REQUIRED_VARIANTS:
+def _has_complete_seeds(alg_dir: Path, min_seeds: int, *, include_observe_update: bool = True) -> bool:
+    """Verify required variants exist under alg_dir with at least min_seeds completed runs per ratio."""
+    required = REQUIRED_VARIANTS if include_observe_update else REQUIRED_VARIANTS[:3]
+    for variant in required:
         variant_dir = alg_dir / variant
         if not variant_dir.exists():
             return False
@@ -190,12 +200,18 @@ def _draw_speed_ratio_panel(
     panel_title: str | None = None,
 ) -> tuple[list[Line2D], list[str]]:
     """Populate one 16A-16E speed-ratio panel on ax and return legend (handles, labels)."""
-    ink, navy, rust, purple, lw = "#24323D", "#234679", "#A6502B", "#6B3FA0", 1.4
-    methods = (
-        ("async", display, rust, -0.05),
-        ("async_smdp", f"Semi-MDP {display}", purple, 0.0),
-        ("async_smdp_update_observing", f"{display} observing when the update will happen", navy, 0.05),
-    )
+    ink, navy, rust, purple, green, lw = "#24323D", "#234679", "#A6502B", "#6B3FA0", "#196951", 1.4
+    if args.include_observe_update:
+        methods: tuple[tuple[str, str, str, float], ...] = (
+            ("async", display, rust, -0.05),
+            ("async_smdp", f"Semi-MDP {display}", purple, 0.0),
+            ("async_smdp_update_observing", f"{display} observing when the update will happen", navy, 0.05),
+        )
+    else:
+        methods = (
+            ("async", f"Async {display}", rust, -0.035),
+            ("async_smdp", f"Semi-MDP {display}", green, 0.035),
+        )
 
     sync_by_ratio, learning_sync_ratio = _load_brg_variant(alg_dir / "sync")
     sync_returns = next(iter(sync_by_ratio.values()))
@@ -352,8 +368,8 @@ def plot_algorithm(algorithm: str, args: Args, *, env_name: str | None = None) -
         handles=handles,
         labels=labels,
         loc="lower center",
-        bbox_to_anchor=(0.52, 0.01),
-        ncol=2,
+        bbox_to_anchor=(0.52, 0.03 if not args.include_observe_update else 0.01),
+        ncol=3 if not args.include_observe_update else 2,
         facecolor="none",
         edgecolor="none",
         handlelength=1.6,
@@ -364,10 +380,14 @@ def plot_algorithm(algorithm: str, args: Args, *, env_name: str | None = None) -
     )
 
     args.output_dir.mkdir(parents=True, exist_ok=True)
-    stem = f"update_observing_{algorithm}" if is_cartpole else f"update_observing_{env_name}_{algorithm}"
+    default_stem = f"update_observing_{algorithm}" if is_cartpole else f"update_observing_{env_name}_{algorithm}"
+    stem = default_stem if args.output_stem is None else args.output_stem
     output_pdf = args.output_dir / f"{stem}.pdf"
     fig.savefig(output_pdf, bbox_inches="tight")
     fig.savefig(output_pdf.with_suffix(".svg"), bbox_inches="tight")
+    if args.preview_png is not None:
+        args.preview_png.parent.mkdir(parents=True, exist_ok=True)
+        fig.savefig(args.preview_png, dpi=240, bbox_inches="tight")
     plt.close(fig)
     print(f"Saved {output_pdf} and {output_pdf.with_suffix('.svg')}")
     return output_pdf
@@ -434,7 +454,13 @@ def _plot_domain_suite(domain_dir: Path, targets: tuple[str, ...], args: Args, *
     )
     for alg in targets:
         qualifying = [
-            env_name for env_name in candidate_envs if _has_complete_seeds(domain_dir / env_name / alg, args.min_seeds)
+            env_name
+            for env_name in candidate_envs
+            if _has_complete_seeds(
+                domain_dir / env_name / alg,
+                args.min_seeds,
+                include_observe_update=args.include_observe_update,
+            )
         ]
         for env_name in qualifying:
             plot_algorithm(alg, args, env_name=env_name)
@@ -447,13 +473,12 @@ def main(args: Args) -> None:
     targets = tuple(DISPLAY_NAMES.keys()) if args.algorithm == "all" else (args.algorithm,)
     match args.env_domain:
         case "gymnax":
-            if args.env_name == "CartPole-v1" or (
-                args.env_name == "all" and not (args.results_dir / "gymnax").exists()
-            ):
+            if args.env_name in ("CartPole-v1", "all"):
                 for alg in targets:
-                    if (args.results_dir / alg / "sync").exists():
+                    if _has_complete_seeds(args.results_dir / alg, args.min_seeds):
                         plot_algorithm(alg, args)
-                return
+                if args.env_name == "CartPole-v1" or not (args.results_dir / "gymnax").exists():
+                    return
             _plot_domain_suite(args.results_dir / "gymnax", targets, args, suite_stem="minatar")
         case "brax":
             _plot_domain_suite(args.results_dir / "brax", targets, args, suite_stem="mujoco")
