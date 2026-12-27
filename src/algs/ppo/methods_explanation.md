@@ -1,12 +1,8 @@
 # PPO Methods Across Synchronised and Asynchronous Settings
 
-## Scenario 1: Stock-Standard PPO in the Synchronised Setting
-
-> For the paper I want to run a PPO method in 3 scenarios.
-> First, run the stock standard method in a synchronised setting to get some baseline performance.
-
-`PPO` in `src/algs/ppo/ppo.py` implements only the standard rollout buffer, GAE calculation, and clipped minibatch update, while `AsyncEnvironment` defaults to `ticks_per_step=1` and `step_duration=0`.
-The environment waits while `perceive`, `act`, and any rollout `update` finish before advancing one step.
+A PPO implementation was run on the usual synchronised setting.
+The implementation is in `src/algs/ppo/ppo.py`, and the `AsyncEnvironment` was set to its defaults of `ticks_per_step=1` and `step_duration=0`.
+The algorithm's `Perceive`, `Act`, and `Learn` execute instantly.
 
 ```python
 env = AsyncEnvironment(cartpole, env_config=env_config, rng_key=env_rng_key)
@@ -21,41 +17,19 @@ for _ in range(total_steps):
 
 <img src="imgs/sync_ppo_timeline.svg" alt="Scenario 1: Stock-standard PPO in the synchronised setting" width="100%">
 
-### Points to Decide
+## When PPO is run on the asynchronous setting.
 
-- **Separate critic versus shared encoder:** `ActorCritic` keeps the value network separate from the policy encoder so `perceive` runs only policy feature extraction and `act` runs only the linear policy head.
-  If you want `perceive` to compute shared features for both policy and value estimation, then `value_estimate` should read those shared features instead of raw observations.
+Before we were able to run PPO on the async setting we needed to come up with some sensible delays caused by its `Perceive`, `Act`, and `Update` functions.
+One option would be to measure the wallclock time on some standard hardware device to find the relative delays for each function.
+However, XLA's fused kernel count can also be used as a proxy.
 
-## Scenario 2: Pricing Delays from XLA Fused Kernel Counts
+<img src="imgs/ppo_kernel_vs_wallclock.svg" alt="XLA fused kernel counts versus GPU wall-clock time across perceive, act, and learn" width="100%">
 
-> Then, I want to put it into an asynchronous setting.
-> I want this to essentially just be running the sync algorithm but in the async setting, so we'll use the fused kernel count to come up with sensible delays for perception, action, and the update.
-
-`PPO.estimate_delays` compiles `perceive`, `act`, and `update` into XLA HLO executables and counts fused kernels on each stage, normalizing by the smallest stage cost into relative integer ticks (`1 : 1 : 26` for the 64-step, 4-epoch, 4-minibatch sweep configuration, and `1 : 1 : 20` for the compact single-minibatch illustration below).
-
+Using the delay of `Perceive is 1 dt`, `Act is 1 dt`, and `Update as 26 dt`, we run the same PPO algorithm in the async setting using the following as a single-threaded blocking algorithm:
 ```python
 delays, raw_kernels = agent.estimate_delays(obs)
 agent = PPO.init(cartpole.num_actions, obs, agent_rng_key, **delays)
-```
 
-<img src="imgs/ppo_fused_kernel_delays.svg" alt="XLA fused-kernel delays for PPO perceive, act, and learn" width="100%">
-
-### Points to Decide
-
-- **Fused kernel count versus XLA FLOPs or bytes accessed:** Pricing by fused kernel counts reflects GPU launch structure on small MLPs (`1 : 1 : 26` for 16 minibatch updates per rollout, giving a `14A` learning-synced ratio), whereas pricing by XLA FLOPs increases the relative update delay with rollout batch size.
-
-## Scenario 2 Execution: Single-Threaded Blocking `dt` Without Readiness Checks
-
-> My expectation for this is that the first is going to have an agent step function that looks stock standard and normal.
-> My expectation for the async PPO is that we just compute these delays and fake a single-threaded blocking setup.
-> So I think to do that all we need to do is just run everything as normal, sum up the dt, pass it down to step.
-> Yes we drop data, no it doesn't check for obs ready or act ready flags.
-
-Running the unmodified `PPO.step` loop with `env.step(action, dt=step_info["dt"])` exposes two failure modes in the asynchronous setting.
-When the agent runs faster than the environment (`ticks_per_step > dt`), `PPO.step` ignores `obs_ready` and `act_ready`, polling repeated stale transitions into its rollout buffer and overwriting unexecuted actions before the environment steps.
-When `update` runs (`dt = perceive_ticks + act_ticks + learn_ticks`) or when the environment outpaces inference, `env.step` advances across multiple environment steps with `default_action` and drops intermediate observations and rewards.
-
-```python
 agent, action, step_info = agent.step(obs)
 for _ in range(total_steps):
     obs, env, reward, done, info = env.step(action, dt=step_info["dt"])
@@ -64,78 +38,161 @@ for _ in range(total_steps):
 
 <img src="imgs/async_ppo_dt_blocking.svg" alt="Scenario 2: Off-the-shelf PPO summing dt without obs_ready or act_ready" width="100%">
 
+**Failure Modes Observed**
+
+We observe a few problems with taking synchronous algorithms to the async setting.
+
+In the async setting, buffers can be out of date, and the environment may only listen to actions on certain intervals. 
+For convenience, the agent receives knowledge on when a new observation has been given as `obs_ready` flag set in `info`. 
+<!-- Notes: 1) as the environment does not change the feedback this is equivalent to scaling up the reward. So these additional rewards could be disregarded (set to zero) and gamma set to 1 during these transitions. 2) These transitions could be viewed as un-monitored states. 3) we've created an augmented MDP, not changing the optimal policy. 4) cumulants could be used to anticipate when the next `obs_ready` and `act_ready` signal could be indicated. The replay buffer is being filled with -->
+
+An `act_ready` flag indicates when the environment is ready to accept an action.
+The environment stores the action received and will replay it is the `repeat action` is sent. 
+TODO: We don't want to assume the environment only receives the action playd on `act_ready` as this would be unreasonably punishing. The act_ready can just be used to signal the deadline prior to stepping
+<!-- Notes: Transitions between these act_ready steps could be temporally abstracted.  -->
+
+The replay buffer is being filled with transitions that are longer than the agent's usual perception and action frequency.
+
+Data is dropped when the `dt` spans environment steps, not recording transitions that actually happen. 
+
+The agent can act using a stale observation when inference completes before `obs_ready`, sending an old action.
+As `PPO.step` is not implemented to use `obs_ready` and `act_ready`, `Perception` and `Action` are triggered using old data instead of waiting for a new observation.
+
+After an update, the previous state and action were computed prior to the update, causing a long transition. 
+When a transition fills the rollout buffer on observation $S_k$, `PPO.step` runs `Learn` and then immediately runs `Perceive` and `Act` on that same pre-update $S_k$ inside one summed `dt` call instead of perceiving the post-update environment state.
+Appropriate discounting should be performed in `PPO.update` instead of bootstrapping with $\gamma$.
+
+<!-- Note: Semi-MDP methods account for this by discounting according to the dt between consecutive actions selected by the agent. -->
+
+In safety critical settings where the agent needs to observe and act in a timely manner, the `default_action=noop` action may be set to prevent a delayed agent from acting without observing. 
+The algorithm could read a `act_ready` flag to time its computation on the right tick, or have a lower-level policy wait for the interval and dispatch the action then.
+
+
 ### Points to Decide
 
-- **Post-update observation staleness:** When the rollout buffer fills on observation $S_k$, `PPO.step` runs `update` and immediately runs `perceive` and `act` on that same pre-update $S_k$ inside one summed `dt` call rather than reading a fresh observation after `update` finishes.
-- **Startup before the first action on `repeat_last` environments:** When inference takes longer than one environment step (`2E` through `16E`), the first environment step occurs before the agent's initial action arrives.
-  Under `jax.jit`, `AsyncEnvironment` applies action `0` until the first action arrives and repeats the latest agent action thereafter.
+On the first step of an async environment, the agent could be planning and incur an initial delay. 
+Outside `jax.jit`, `AsyncEnvironment` raises `ValueError` when `default_action="repeat_last"` steps before any action arrives, whereas under `jax.jit` it currently applies action `0` until the first action arrives.
+We need to define better behavior for environments without a default action, so we should just require a default action.
+  
 
-## Scenario 3: Semi-MDP PPO
+## Semi-MDP PPO
 
-> Then Semi-MDP PPO is doing some sensible things.
-> Like aligning perception with the obs_ready flag, and acting probably asap, then the update can run.
-> The low level loop will send None's and when act_ready sends the most recent action.
+Semi-MDPs were introduced to handle environments with continous, variable time between actions taken by the agent.
+The number of ticks between agent decisions are recorded so that the return target is adjusted according to an n-step update, where n is the number of ticks. 
+We include this baseline to illustrate that there are many more issues presented in the async setting than proper temporal discounting.
 
-`SemiMDPPPO` in `src/algs/ppo/ppo_semi_mdp.py` subclasses `PPO` and adds tick-level scheduling plus Semi-MDP credit assignment.
-Perception starts only on `obs_ready`, `act` runs immediately after `perceive` using the pre-update parameters so a fresh action is ready before `learn` blocks, and the low-level loop sends `None` on every tick except `act_ready`, where it sends `latest_action`.
-While `SemiMDPPPO` is busy across $\Delta$ environment steps, rewards accumulate as $\sum_{k=0}^{\Delta - 1} \gamma^k r_{t+k+1}$ (stopping if the episode terminates), and GAE discounts bootstrap values and advantage traces by $\gamma^{\Delta}$.
+The agent stores when observations occur and their "wallclock time" in ticks. 
+This is used to discount according to ticks. 
+<!-- Note: this doesn't account for the agent's discount factor not aligning with the environment's objective..  -->
 
 ```python
-reward, done = 0.0, False
-info = {
-    "obs_ready": True,
-    "act_ready": (1 + env.step_duration) % env.ticks_per_step == 0,
-}
+@struct.dataclass
+class SemiMDPPPO(PPO):
+    @classmethod
+    def _buffer_prototype(cls, flat_obs: jax.Array) -> dict[str, jax.Array]:
+        return {**super()._buffer_prototype(flat_obs), "duration": jnp.float32(1.0)}
 
-for _ in range(total_ticks):
-    agent, latest_action, step_info = agent.step(obs, reward, done, info)
-    action = latest_action if (info["act_ready"] and step_info["has_action"]) else None
-    obs, env, reward, done, info = env.step(action)
+    def _discounts(self, batch: dict[str, jax.Array]) -> jax.Array:
+        return jnp.float32(self.gamma) ** batch["duration"].astype(jnp.float32)
 ```
 
-<img src="imgs/semi_mdp_ppo_timeline.svg" alt="Scenario 3: Semi-MDP PPO aligning perception with obs_ready and sending None until act_ready" width="100%">
+<img src="imgs/semi_mdp_ppo_timeline.svg" alt="Scenario 3: Pure Semi-MDP PPO discounting multi-step transitions without async tick logic" width="100%">
 
-### Points to Decide
+## Scenario 4: Async PPO
 
-- **Resuming after `Learn` finishes between environment steps:** `SemiMDPPPO` starts `perceive` strictly on `obs_ready`, so when `Learn` finishes at tick `32` between environment steps, the agent waits for the next `obs_ready` at tick `35` rather than immediately perceiving observation $S_6$ from tick `30`.
-- **Action sent on `act_ready` during a long update:** Sending `latest_action` on every `act_ready` repeats the agent's pre-update action across the update, matching `default_action="repeat_last"` on CartPole.
-  If you want environments with an explicit no-op `default_action` to execute no-op once the update blocks new perception, then the loop should send `latest_action` only once per completed decision and `None` thereafter.
+`AsyncPPO` in `src/algs/ppo/ppo_async.py` subclasses `SemiMDPPPO` and adds the low-level asynchronous controller.
 
-## Scenario 4: PPO Observing When the Update Will Happen
+Data is not discarded, rewards are accumulated and an n-step reward is used to discount. 
 
-> Would you be able to setup and run update observing as well please?
+After an update, the agent immediately gets the most recent observation and selects an action. 
+If a new observation occurs during this timeframe, perception is invoked again to use that information.
+Perception and action are only cancelled after the update to prevent a fast environment from cancelling all work done by the agent.
 
-`ObserveUpdatePPO` in `src/algs/ppo/ppo_observe_update.py` subclasses `SemiMDPPPO` and overrides only `init` and `_format_obs`.
-Before `perceive` encodes each observation, `_format_obs` appends $\lceil \log_2 K \rceil$ binary rollout-index bits plus a single pre-update indicator bit that turns on (`1`) for the decision immediately preceding `Learn`, letting the policy choose an action prepared to repeat across the blocking update.
+What are the other issues that are addressed? 
+
+
+<img src="imgs/async_ppo_timeline.svg" alt="Scenario 4: Async PPO with obs_ready alignment, discounted reward accumulation, and smart post-update recovery" width="100%">
+
+## Scenario 5: Async PPO Observing the Update
+
+`AsyncPPOObservingUpdate` in `src/algs/ppo/ppo_observe_update.py` subclasses `AsyncPPO` and appends $\lceil \log_2 K \rceil$ binary rollout-counter bits plus a single pre-update indicator bit (`1` on the decision immediately preceding `Learn`), giving the policy and value network inputs that distinguish normal rollout steps from the pre-update step whose chosen action repeats across `Learn`.
 
 ```python
-class ObserveUpdatePPO(SemiMDPPPO):
+@struct.dataclass
+class AsyncPPOObservingUpdate(AsyncPPO):
     def _format_obs(self, obs: jax.Array) -> jax.Array:
         buffer_index = self.cursor % jnp.int32(self.rollout_steps)
         num_bits = max(1, (self.rollout_steps - 1).bit_length())
         index_bits = ((buffer_index >> jnp.arange(num_bits, dtype=jnp.int32)) & 1).astype(jnp.float32)
-        update_flag = ((self.cursor > 0) & (buffer_index == 0) & (jnp.int32(self.learn_ticks) > 0)).astype(
-            jnp.float32
-        )[None]
+        update_flag = (
+            (self.cursor > 0) & (buffer_index == 0) & (~self.update_done_for_cursor) & (jnp.int32(self.learn_ticks) > 0)
+        ).astype(jnp.float32)[None]
         return jnp.concatenate((jnp.asarray(obs, dtype=jnp.float32).reshape(-1), index_bits, update_flag))
 ```
 
-<img src="imgs/observe_update_ppo_timeline.svg" alt="Scenario 4: Update-observing PPO appending rollout-index bits and pre-update flag" width="100%">
+<img src="imgs/observe_update_ppo_timeline.svg" alt="Scenario 5: Async PPO Observing the Update with binary counter bits and pre-update indicator" width="100%">
 
-### Points to Decide
+The two three-minute side-by-side rollout videos below (`4,500` environment steps at `25` frames per second on `CartPole-v1` at `1.5A` under `1 : 1 : 26`, median seed `1` after one million training steps) show how update observability changes online control around each orange nine-step `Learn` freeze.
+In the first comparison against `PPO`, `Async PPO Observing the Update` tilts the pole toward the opposite side right before each orange `Learn` window and selects the counter-pushing action so repeating that single action across `Learn` arcs the pole smoothly through zero degrees without crossing the twelve-degree boundary, whereas `PPO` enters `Learn` blind and falls past twelve degrees.
 
-- **Binary counter bits versus scalar countdown trace:** `ObserveUpdatePPO` and the Figure 6 caption in `paper/main.tex` append $\lceil \log_2 K \rceil$ binary counter bits plus the pre-update bit, whereas the Section 3.5 body text in `paper/main.tex` describes a scalar timer decaying by $1 / K$ per step plus the pre-update bit.
+<video controls width="100%" src="imgs/ppo_vs_observe_update_1_5a.mp4"></video>
 
-## Speed-Ratio Sweep on CartPole-v1
+In the second comparison against `Semi-MDP PPO`, temporal discounting by elapsed ticks without an asynchronous controller or update features still enters each nine-step `Learn` window blind and repeatedly crosses twelve degrees.
 
-We evaluated all four methods across rational inference-to-environment speed ratios from `16A` to `16E` on `CartPole-v1` (`32` seeds per ratio, one million environment steps per run, wrapped with `LogWrapper` inside `AsyncEnvironment` so logged returns measure true environment performance).
-Off-the-shelf `PPO` degraded in both directions away from `4A`: in the fast-agent regime (`16A` through `6A`), ignoring `obs_ready` and `act_ready` filled the rollout buffer with repeated stale transitions and unexecuted actions, while in the update-delayed and slow-agent regimes (`3A` through `16E`), blocking `dt` calls dropped intermediate observations and rewards.
-`SemiMDPPPO` matched the `Sync` baseline from `16A` through `4A` and lifted `3A` return by aligning perception with `obs_ready`, sending `None` until `act_ready`, and discounting accumulated rewards and GAE bootstraps across multi-step durations.
-`ObserveUpdatePPO` extended near-synchronous return across `3A` and `2A` and raised `1.5A` return by observing when the blocking update was about to repeat its chosen action.
+<video controls width="100%" src="imgs/semi_mdp_vs_observe_update_1_5a.mp4"></video>
 
-<img src="imgs/update_observing_ppo.svg" alt="Speed-ratio sweep comparing Sync PPO, PPO, Semi-MDP PPO, and PPO observing when the update will happen on CartPole-v1" width="100%">
+## Runtime Critic Diagnostics
 
-### Points to Decide
+Evaluating the critic at inference time (`agent.value(obs)`) across `32` trained seeds on `CartPole-v1` (`1 : 1 : 26`) tests whether online temporal-difference error $|\delta_t|$ and realized value error $|V(S_t) - G_t|$ expose each asynchronous failure mode before and after each algorithmic fix.
 
-- **Reward attribution when inference exceeds one environment step (`2E` through `16E`):** When `perceive_ticks + act_ticks` spans multiple environment steps, steps occurring before `act` finishes execute the previous action while `SemiMDPPPO` currently attributes rewards across the decision interval `[obs_ready, next_idle_obs_ready]` to the newly computed action.
-  If you want `SemiMDPPPO` to attribute pre-`act` rewards to the previous action that was still held in the environment, then the reward boundary should shift from `obs_ready` to `act` completion.
+<img src="imgs/update_attribution_timeline.svg" alt="Unaligned versus aligned multi-step reward attribution across Learn in Async PPO" width="100%">
+
+When the agent runs faster than the environment, `PPO` steps without checking `obs_ready` and records repeated rewards in the rollout buffer.
+Because `PPO` computes bootstrap targets from the repeated rewards, `PPO` showed low online temporal-difference error while overestimating true discounted return.
+`Semi-MDP PPO` discounts by elapsed ticks between decisions rather than environment steps, so `Semi-MDP PPO` also accumulated large value error at high agent speeds.
+
+`Async PPO` waits for `obs_ready` and accumulates discounted rewards across busy ticks.
+Aligning perception with `obs_ready` reduced `Async PPO` value error to the synchronous baseline whenever an update finished within one environment step.
+
+Once an update spans multiple environment steps, `PPO` and `Semi-MDP PPO` drop intermediate transitions during `Learn`.
+Both blocking methods produced large value error once updates crossed environment steps.
+`Async PPO` attributes all discounted rewards accumulated during `Learn` to the pre-update transition and refreshes stale actions after `Learn` finishes.
+
+Across sixty-four decisions before and after the update at `2A`, `Async PPO` kept online temporal-difference error low on normal steps, yet online temporal-difference error spiked on the update step.
+The update-step spike occurs because the value network receives identical observation features on normal steps and on the pre-update step.
+Appending the binary rollout counter and pre-update bit in `Async PPO Observing the Update` cut the update-step spike and lowered value error across multi-step update speeds.
+
+<img src="imgs/ppo_runtime_critic_diagnostics.svg" alt="Online temporal-difference error across sixty-four decisions before and after the update at 2A, and value error across speed ratios" width="100%">
+
+## Rollout Counter Feature Comparison
+
+To represent the update schedule in `Async PPO Observing the Update`, we compared counting down toward the update against counting up from zero, each with and without an explicit pre-update bit.
+Without the pre-update bit, the first hidden layer must isolate the pre-update step from a combination of binary counter bits, whereas the pre-update bit marks the final step before `Learn` directly.
+
+<img src="imgs/ppo_counter_features_illustration.svg" alt="Countdown versus countup binary rollout-counter features with the explicit pre-update bit" width="100%">
+
+On `CartPole-v1`, adding the pre-update bit raised return for both counting directions once updates spanned multiple environment steps.
+Counting down with the pre-update bit achieved higher return than counting up across the multi-step update regime.
+
+<img src="imgs/ppo_counter_feature_comparison.svg" alt="Comparison of counting up versus counting down with and without the pre-update bit across speed ratios" width="100%">
+
+## Speed-Ratio Sweeps and Update-Cost Sensitivity on CartPole-v1
+
+We swept all five PPO methods across inference-to-environment speed ratios from `16A` to `16E` on `CartPole-v1`.
+Under the fused-kernel delay ratio `1 : 1 : 26`, both `PPO` and `Semi-MDP PPO` lost return whenever the agent speed differed from the environment speed.
+Discounting by elapsed ticks in `Semi-MDP PPO` therefore does not resolve asynchronous delays without an asynchronous controller.
+
+`Async PPO` matched synchronous return across fast-agent speeds down to `Learning Synced`, where the entire update finishes within one environment step.
+Once the environment stepped during `Learn`, `Async PPO` lost return while `Async PPO Observing the Update` sustained high return into faster environments.
+
+<img src="imgs/update_observing_ppo.svg" alt="Speed-ratio sweep at 1:1:26 comparing Sync PPO, PPO, Semi-MDP PPO, Async PPO, and Async PPO Observing the Update on CartPole-v1" width="100%">
+
+Reducing the update duration to `1 : 1 : 8` shifted the `Learning Synced` boundary toward faster environments for both asynchronous controllers.
+`Async PPO Observing the Update` maintained near-synchronous return through `Inference Synced` and outperformed `Async PPO` once updates crossed environment steps.
+
+<img src="imgs/update_observing_ppo_1_1_8.svg" alt="Speed-ratio sweep at 1:1:8 comparing Sync PPO, PPO, Semi-MDP PPO, Async PPO, and Async PPO Observing the Update on CartPole-v1" width="100%">
+
+Sweeping update duration from zero ticks to twenty-six ticks maps how update cost shapes return across all speed ratios.
+Across every update cost, `Async PPO` held synchronous return up to the `Learning Synced` boundary, and `Async PPO Observing the Update` extended high return past `Learning Synced` into the multi-step update regime.
+
+<img src="imgs/ppo_update_cost_sensitivity.svg" alt="Two-dimensional update-cost sensitivity heatmaps across PPO, Semi-MDP PPO, Async PPO, and Async PPO Observing the Update on CartPole-v1" width="100%">

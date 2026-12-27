@@ -21,48 +21,84 @@ def _any_across_axes(flag: jax.Array) -> jax.Array:
     return flag
 
 
+def _cond_across_axes(pred: Any, true_fn: Any, false_fn: Any, operand: Any) -> Any:
+    """Evaluate true_fn or false_fn directly in eager Python, or via jax.lax.cond under JAX tracing."""
+    if not isinstance(pred, jax.core.Tracer):
+        return true_fn(operand) if bool(pred) else false_fn(operand)
+    return jax.lax.cond(_any_across_axes(pred), true_fn, false_fn, operand)
+
+
 class ActorCritic(nn.Module):
-    """Actor-critic network with policy feature encoder, policy head, and value critic."""
+    """Actor-critic network with discrete or Gaussian policy head and optional MinAtar conv stem."""
 
     action_dim: int
+    continuous: bool = False
+    conv_image_shape: tuple[int, int, int] | None = None
+    hidden_dims: tuple[int, ...] = (64, 64)
+    activation: str = "tanh"
+    shared_encoder: bool = False
 
     def setup(self) -> None:
         """Create the policy feature encoder, policy head, and value network."""
+        act_fn = nn.tanh if self.activation == "tanh" else nn.relu
         hidden_init = nn.initializers.orthogonal(jnp.sqrt(2.0))
+        if self.conv_image_shape is not None:
+            self.actor_conv = nn.Conv(
+                features=16, kernel_size=(3, 3), strides=(1, 1), padding="VALID", kernel_init=hidden_init
+            )
+            if not self.shared_encoder:
+                self.critic_conv = nn.Conv(
+                    features=16, kernel_size=(3, 3), strides=(1, 1), padding="VALID", kernel_init=hidden_init
+                )
         self.encoder = nn.Sequential(
-            [
-                nn.Dense(64, kernel_init=hidden_init),
-                nn.tanh,
-                nn.Dense(64, kernel_init=hidden_init),
-                nn.tanh,
-            ]
+            [layer for size in self.hidden_dims for layer in (nn.Dense(size, kernel_init=hidden_init), act_fn)]
         )
         self.actor = nn.Dense(self.action_dim, kernel_init=nn.initializers.orthogonal(0.01))
-        self.critic = nn.Sequential(
-            [
-                nn.Dense(64, kernel_init=hidden_init),
-                nn.tanh,
-                nn.Dense(64, kernel_init=hidden_init),
-                nn.tanh,
-                nn.Dense(1, kernel_init=nn.initializers.orthogonal(1.0)),
-            ]
-        )
+        if self.continuous:
+            self.log_std = self.param("log_std", nn.initializers.zeros, (self.action_dim,))
+        if self.shared_encoder:
+            self.critic_head = nn.Dense(1, kernel_init=nn.initializers.orthogonal(1.0))
+        else:
+            self.critic = nn.Sequential(
+                [
+                    *(layer for size in self.hidden_dims for layer in (nn.Dense(size, kernel_init=hidden_init), act_fn)),
+                    nn.Dense(1, kernel_init=nn.initializers.orthogonal(1.0)),
+                ]
+            )
+
+    def _encode_conv_stem(self, obs: jax.Array, conv_layer: nn.Module) -> jax.Array:
+        assert self.conv_image_shape is not None
+        height, width, channels = self.conv_image_shape
+        image_dim = height * width * channels
+        batch_shape = obs.shape[:-1]
+        image = obs[..., :image_dim].reshape((*batch_shape, height, width, channels))
+        act_fn = nn.tanh if self.activation == "tanh" else nn.relu
+        conv_flat = act_fn(conv_layer(image)).reshape((*batch_shape, -1))
+        extra = obs[..., image_dim:]
+        return jnp.concatenate((conv_flat, extra), axis=-1) if extra.shape[-1] > 0 else conv_flat
 
     def construct_features(self, obs: jax.Array) -> jax.Array:
         """Encode obs into hidden representation features."""
-        return self.encoder(obs)
+        stem = obs if self.conv_image_shape is None else self._encode_conv_stem(obs, self.actor_conv)
+        return self.encoder(stem)
 
-    def policy(self, features: jax.Array) -> jax.Array:
-        """Compute unnormalized action logits from hidden features."""
-        return self.actor(features)
+    def policy(self, features: jax.Array) -> Any:
+        """Compute unnormalized action logits (discrete) or (mean, log_std) (continuous)."""
+        out = self.actor(features)
+        return (out, self.log_std) if self.continuous else out
 
     def value_estimate(self, obs: jax.Array) -> jax.Array:
         """Compute scalar state-value estimates from obs."""
-        return self.critic(obs).squeeze(-1)
+        if self.shared_encoder:
+            return self.critic_head(self.construct_features(obs)).squeeze(-1)
+        stem = obs if self.conv_image_shape is None else self._encode_conv_stem(obs, self.critic_conv)
+        return self.critic(stem).squeeze(-1)
 
-    def __call__(self, obs: jax.Array) -> tuple[jax.Array, jax.Array]:
-        """Return policy logits and scalar state-value estimates for obs."""
-        return self.policy(self.construct_features(obs)), self.value_estimate(obs)
+    def __call__(self, obs: jax.Array) -> tuple[Any, jax.Array]:
+        """Return policy output and scalar state-value estimates for obs."""
+        features = self.construct_features(obs)
+        val = self.critic_head(features).squeeze(-1) if self.shared_encoder else self.value_estimate(obs)
+        return self.policy(features), val
 
 
 @struct.dataclass
@@ -84,16 +120,29 @@ class PPO(Agent):
     clip_eps: float = struct.field(pytree_node=False, default=0.2)
     entropy_coef: float = struct.field(pytree_node=False, default=0.01)
     vf_coef: float = struct.field(pytree_node=False, default=0.5)
+    continuous: bool = struct.field(pytree_node=False, default=False)
 
     perceive_ticks: jax.Array = struct.field(default_factory=lambda: jnp.int32(0))
     act_ticks: jax.Array = struct.field(default_factory=lambda: jnp.int32(0))
     learn_ticks: jax.Array = struct.field(default_factory=lambda: jnp.int32(0))
 
     @classmethod
-    def _buffer_prototype(cls, flat_obs: jax.Array) -> dict[str, jax.Array]:
+    def _formatted_obs_prototype(cls, obs: jax.Array, rollout_steps: int) -> jax.Array:
+        del rollout_steps
+        return jnp.asarray(obs, dtype=jnp.float32).reshape(-1)
+
+    @classmethod
+    def _buffer_prototype(
+        cls,
+        flat_obs: jax.Array,
+        *,
+        continuous: bool = False,
+        action_dim: int = 1,
+    ) -> dict[str, jax.Array]:
+        action_proto = jnp.zeros((action_dim,), dtype=jnp.float32) if continuous else jnp.int32(0)
         return {
             "obs": flat_obs,
-            "action": jnp.int32(0),
+            "action": action_proto,
             "log_prob": jnp.float32(0.0),
             "reward": jnp.float32(0.0),
             "done": jnp.bool_(False),
@@ -114,42 +163,61 @@ class PPO(Agent):
         perceive_ticks: int | jax.Array = 0,
         act_ticks: int | jax.Array = 0,
         learn_ticks: int | jax.Array = 0,
+        continuous: bool = False,
+        conv_image_shape: tuple[int, int, int] | None = None,
+        hidden_dims: tuple[int, ...] = (64, 64),
+        activation: str = "tanh",
+        shared_encoder: bool = False,
         **hyperparams: Any,
     ) -> PPO:
-        """Initialize ActorCritic, Adam optimizer, rollout buffer, and optional stage delays.
+        """Initialize ActorCritic, Adam optimizer, rollout buffer, and delays for perception, action, and the update.
 
         Args:
-            action_dim: Number of discrete actions.
+            action_dim: Number of discrete actions or continuous action dimensions.
             obs: Prototype environment observation array.
             rng_key: JAX PRNG key for network initialization and action sampling.
             lr: Adam learning rate.
-            max_grad_norm: Global gradient norm clip threshold applied separately to actor and critic.
+            max_grad_norm: Global gradient norm clip threshold.
             rollout_steps: Number of transitions collected per PPO update.
             perceive_ticks: Ticks spent constructing features per decision.
             act_ticks: Ticks spent sampling an action per decision.
             learn_ticks: Ticks spent updating network parameters when the rollout buffer fills.
+            continuous: Use diagonal Gaussian continuous policy when True.
+            conv_image_shape: Optional (H, W, C) shape for MinAtar convolutional stem.
+            hidden_dims: Hidden Dense layer widths.
+            activation: Activation function name ("tanh" or "relu").
+            shared_encoder: Share feature trunk between actor and critic when True.
             **hyperparams: Optional overrides for PPO scalar hyperparameters.
 
         Returns:
             Initialized PPO PyTree instance.
         """
-        flat_obs = jnp.asarray(obs, dtype=jnp.float32).reshape(-1)
+        flat_obs = cls._formatted_obs_prototype(obs, rollout_steps)
         next_rng_key, init_rng_key = jax.random.split(rng_key)
-        architecture = ActorCritic(action_dim=action_dim)
+        architecture = ActorCritic(
+            action_dim=action_dim,
+            continuous=continuous,
+            conv_image_shape=conv_image_shape,
+            hidden_dims=hidden_dims,
+            activation=activation,
+            shared_encoder=shared_encoder,
+        )
         params = architecture.init(init_rng_key, flat_obs)
 
         def _branch_tx() -> optax.GradientTransformation:
             return optax.chain(optax.clip_by_global_norm(max_grad_norm), optax.adam(lr, eps=1e-5))
 
         def _branch_label(path: tuple[Any, ...], _leaf: Any) -> str:
-            return "critic" if any(getattr(key, "key", None) == "critic" for key in path) else "actor"
+            if shared_encoder:
+                return "actor"
+            return "critic" if any(getattr(key, "key", None) in ("critic", "critic_conv") for key in path) else "actor"
 
-        tx = optax.multi_transform(
+        tx = _branch_tx() if shared_encoder else optax.multi_transform(
             {"actor": _branch_tx(), "critic": _branch_tx()},
             jax.tree_util.tree_map_with_path(_branch_label, params),
         )
-        train_state = TrainState.create(apply_fn=architecture.apply, params=params, tx=tx)
-        prototype = cls._buffer_prototype(flat_obs)
+        train_state = TrainState.create(apply_fn=architecture.apply, params=params, tx=tx).replace(step=jnp.int32(0))
+        prototype = cls._buffer_prototype(flat_obs, continuous=continuous, action_dim=action_dim)
         buffer = jax.tree.map(lambda leaf: jnp.zeros((rollout_steps, *leaf.shape), leaf.dtype), prototype)
         return cls(
             architecture=architecture,
@@ -157,6 +225,7 @@ class PPO(Agent):
             buffer=buffer,
             cursor=jnp.int32(0),
             rollout_steps=rollout_steps,
+            continuous=continuous,
             perceive_ticks=jnp.int32(perceive_ticks),
             act_ticks=jnp.int32(act_ticks),
             learn_ticks=jnp.int32(learn_ticks),
@@ -191,6 +260,10 @@ class PPO(Agent):
     def _format_obs(self, obs: jax.Array) -> jax.Array:
         return jnp.asarray(obs, dtype=jnp.float32).reshape(-1)
 
+    def value(self, obs: jax.Array) -> jax.Array:
+        """Compute scalar critic value prediction for obs at runtime."""
+        return self.architecture.bind(self.train_state.params).value_estimate(self._format_obs(obs))
+
     def perceive(self, obs: jax.Array) -> tuple[PPO, dict[str, jax.Array]]:
         """Construct hidden representation features from obs."""
         flat_obs = self._format_obs(obs)
@@ -198,11 +271,17 @@ class PPO(Agent):
         return self, {"obs": flat_obs, "hidden_representation": features}
 
     def act(self, agent_state: dict[str, jax.Array]) -> tuple[PPO, tuple[jax.Array, jax.Array]]:
-        """Sample a categorical action and its log-probability from hidden representation features."""
+        """Sample a discrete or diagonal-Gaussian action and its log-probability from hidden features."""
         next_rng_key, act_rng_key = jax.random.split(self.rng_key)
-        logits = self.architecture.bind(self.train_state.params).policy(agent_state["hidden_representation"])
-        action = jax.random.categorical(act_rng_key, logits)
-        return self.replace(rng_key=next_rng_key), (action, jax.nn.log_softmax(logits)[action])
+        policy_out = self.architecture.bind(self.train_state.params).policy(agent_state["hidden_representation"])
+        if self.continuous:
+            mean, log_std = policy_out
+            noise = jax.random.normal(act_rng_key, mean.shape, dtype=jnp.float32)
+            action = mean + jnp.exp(log_std) * noise
+            log_prob = jnp.sum(-0.5 * (jnp.square(noise) + 2.0 * log_std + jnp.log(2.0 * jnp.pi)))
+            return self.replace(rng_key=next_rng_key), (action, log_prob)
+        action = jax.random.categorical(act_rng_key, policy_out)
+        return self.replace(rng_key=next_rng_key), (action, jax.nn.log_softmax(policy_out)[action])
 
     def _discounts(self, batch: dict[str, jax.Array]) -> jax.Array:
         return jnp.broadcast_to(jnp.float32(self.gamma), batch["reward"].shape)
@@ -257,9 +336,18 @@ class PPO(Agent):
             )
 
             def loss_fn(params: Any) -> tuple[jax.Array, jax.Array]:
-                logits, values = self.architecture.bind(params)(minibatch["obs"])
-                all_log_probs = jax.nn.log_softmax(logits)
-                log_probs = all_log_probs[jnp.arange(minibatch["obs"].shape[0]), minibatch["action"]]
+                policy_out, values = self.architecture.bind(params)(minibatch["obs"])
+                if self.continuous:
+                    means, log_std = policy_out
+                    scaled_diff = (minibatch["action"] - means) * jnp.exp(-log_std)
+                    log_probs = jnp.sum(
+                        -0.5 * (jnp.square(scaled_diff) + 2.0 * log_std + jnp.log(2.0 * jnp.pi)), axis=-1
+                    )
+                    entropy = jnp.sum(0.5 + 0.5 * jnp.log(2.0 * jnp.pi) + log_std)
+                else:
+                    all_log_probs = jax.nn.log_softmax(policy_out)
+                    log_probs = all_log_probs[jnp.arange(minibatch["obs"].shape[0]), minibatch["action"]]
+                    entropy = -jnp.sum(jnp.exp(all_log_probs) * all_log_probs, axis=-1).mean()
                 log_ratio = log_probs - minibatch["log_prob"]
                 ratio = jnp.exp(log_ratio)
                 clipped = jnp.clip(ratio, 1.0 - self.clip_eps, 1.0 + self.clip_eps) * normalized_advantages
@@ -270,7 +358,6 @@ class PPO(Agent):
                 value_losses = jnp.square(values - minibatch["target"])
                 value_losses_clipped = jnp.square(values_clipped - minibatch["target"])
                 value_loss = 0.5 * jnp.maximum(value_losses, value_losses_clipped).mean()
-                entropy = -jnp.sum(jnp.exp(all_log_probs) * all_log_probs, axis=-1).mean()
                 approx_kl = ((ratio - 1.0) - log_ratio).mean()
                 total_loss = policy_loss + self.vf_coef * value_loss - self.entropy_coef * entropy
                 return total_loss, jnp.stack((policy_loss, value_loss, entropy, approx_kl))
@@ -323,7 +410,7 @@ class PPO(Agent):
         done: Any = False,
         info: dict[str, Any] | None = None,
     ) -> tuple[PPO, jax.Array, dict[str, Any]]:
-        """Run one standard PPO step, summing stage delays into dt without checking obs_ready or act_ready.
+        """Run one standard PPO step, summing perception, action, and update delays into dt without readiness checks.
 
         Args:
             obs: Latest observation returned by the environment.
@@ -351,14 +438,16 @@ class PPO(Agent):
             selected_metrics = jnp.where(should_update, metrics, empty_metrics)
             return selected_agent, selected_metrics
 
-        agent, learn_metrics = jax.lax.cond(
-            _any_across_axes(should_update),
+        agent, learn_metrics = _cond_across_axes(
+            should_update,
             _apply_update,
             lambda collecting: (collecting, empty_metrics),
             agent,
         )
 
-        # Perceive and act for the next decision, adding learn_ticks to dt whenever an update ran.
+        # Perceive and act for the next decision, adding learn_ticks to dt only when the episode continues.
         agent, action = agent._record_decision(obs)
-        dt = inference_dt + jnp.where(should_update, jnp.int32(agent.learn_ticks), jnp.int32(0))
+        dt = inference_dt + jnp.where(
+            should_update & (~jnp.bool_(done)), jnp.int32(agent.learn_ticks), jnp.int32(0)
+        )
         return agent, action, {"dt": dt, "learn": learn_metrics}

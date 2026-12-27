@@ -183,9 +183,9 @@ def _record_single_model(
     update_cost = args.update_ticks if update_ticks_override is None else update_ticks_override
 
     if args.algorithm == "ppo":
-        from algs.ppo import SemiMDPPPO
+        from algs.ppo import AsyncPPO
 
-        ppo_agent = SemiMDPPPO.init(
+        ppo_agent = AsyncPPO.init(
             2,
             initial_observation,
             jax.random.key(1),
@@ -265,10 +265,10 @@ def _algorithm_models(args: TimelinePlotArgs) -> tuple[Any, dict[str, tuple[type
     )
 
     if args.algorithm == "ppo":
-        from algs.ppo import SemiMDPPPO
+        from algs.ppo import AsyncPPO
 
         config: Any = _load_ppo_config(args)
-        base_cls: type[Any] = SemiMDPPPO
+        base_cls: type[Any] = AsyncPPO
     elif args.algorithm == "treeqn":
         from algs.treeqn import TreeQNBase, TreeQNConfig
 
@@ -390,9 +390,9 @@ def _draw_box(
 ) -> None:
     """Draw one rounded timeline stage box with centered text."""
     longest_line = max(len(part) for part in label.split("\n"))
-    # Shrink label font proportionally when long labels sit inside narrow boxes.
-    est_width = longest_line * (font_size * 0.0076)
-    adjusted_font = font_size if est_width <= width * 0.86 else max(5.2, font_size * (width * 0.86) / est_width)
+    # Shrink label font proportionally only when mixed-case labels exceed the available box width.
+    est_width = longest_line * (font_size * 0.0058)
+    adjusted_font = font_size if est_width <= width * 0.90 else max(6.4, font_size * (width * 0.90) / est_width)
     axes.add_patch(
         FancyBboxPatch(
             (left, bottom),
@@ -514,12 +514,12 @@ def _draw_lanes(
             fontsize=8.8,
             color=palette.ink,
         )
-    axes.text(lane_left - 0.08, axis_y, "Time", ha="right", va="center", fontsize=8.0, color=palette.ink)
-    axes.text(lane_left - 0.08, env_y + box_height / 2, r"\textbf{Env}", ha="right", va="center", fontsize=8.2, color=palette.ink)
+    axes.text(lane_left - 0.06, axis_y, "Time", ha="right", va="center", fontsize=8.0, color=palette.ink)
+    axes.text(lane_left - 0.06, env_y + box_height / 2, r"\textbf{Env}", ha="right", va="center", fontsize=8.2, color=palette.ink)
 
     if panel.multi_lane:
         axes.text(
-            lane_left - 0.08,
+            lane_left - 0.06,
             policy_y + box_height / 2,
             rf"\textbf{{{panel.policy_label}}}",
             ha="right",
@@ -528,7 +528,7 @@ def _draw_lanes(
             color=palette.ink,
         )
         axes.text(
-            lane_left - 0.08,
+            lane_left - 0.06,
             learner_y + box_height / 2,
             rf"\textbf{{{panel.learner_label}}}",
             ha="right",
@@ -538,7 +538,7 @@ def _draw_lanes(
         )
         lane_ys: tuple[float, ...] = (env_y, policy_y, learner_y)
     else:
-        axes.text(lane_left - 0.08, policy_y + box_height / 2, r"\textbf{Agent}", ha="right", va="center", fontsize=8.2, color=palette.ink)
+        axes.text(lane_left - 0.06, policy_y + box_height / 2, r"\textbf{Agent}", ha="right", va="center", fontsize=8.2, color=palette.ink)
         lane_ys = (env_y, policy_y)
 
     for lane_y in lane_ys:
@@ -1054,8 +1054,8 @@ def _draw_panel(
     max_tick = float(len(panel.new_observation) - 1) + 0.5
     row_labels = (panel.policy_label, panel.learner_label) if panel.multi_lane else ("Agent",)
     longest_label = max(len(lbl) for lbl in (*row_labels, "Time", "Env"))
-    lane_left = max(0.72, 0.088 * longest_label + 0.14)
-    lane_right = width_inches - 0.08
+    lane_left = 0.068 * longest_label + 0.09
+    lane_right = width_inches - 0.04
 
     def tick_to_x(tick_value: float) -> float:
         return lane_left + (tick_value - min_tick) / (max_tick - min_tick) * (lane_right - lane_left)
@@ -1113,14 +1113,16 @@ def _draw_panel(
             axes, _runs_from_mask(mask), policy_y, box_height, label, edge, fill, display_start_tick, num_ticks, tick_to_x
         )
 
+    boundary_set = {int(b) for b in boundary_ticks}
     for spans, label in ((panel.agent_step_spans, panel.agent_step_label), (_runs_from_mask(panel.ran_act), "Act")):
         drawn = _draw_interval_boxes(
             axes, spans, policy_y, box_height, label, palette.navy, palette.navy_fill, display_start_tick, num_ticks, tick_to_x
         )
         for action_index, _, end in drawn:
+            emit_pos = float(end) - (0.16 if int(end) in boundary_set else 0.0)
             _draw_transfer_arrow(
                 axes,
-                float(end),
+                emit_pos,
                 policy_y,
                 env_y,
                 env_step_intervals,
