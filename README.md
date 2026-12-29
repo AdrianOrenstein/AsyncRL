@@ -5,8 +5,8 @@
 ```python
 import gymnax
 import jax
-from algs import PPO
-from async_rl import AsyncEnvironment
+from algs.ppo.ppo import PPO
+from async_rl.async_environment import AsyncEnvironment
 
 agent_rng_key, env_rng_key = jax.random.split(jax.random.key(0))
 acrobot, env_config = gymnax.make("Acrobot-v1")
@@ -78,8 +78,8 @@ Wrapping an environment with `AsyncEnvironment` will, by default, replicate the 
 ```python
 import gymnax
 import jax
-from algs import PPO
-from async_rl import AsyncEnvironment
+from algs.ppo.ppo import PPO
+from async_rl.async_environment import AsyncEnvironment
 
 # Make rng keys
 agent_rng_key, env_rng_key = jax.random.split(jax.random.key(0))
@@ -210,7 +210,7 @@ To define how the agent behaves during a slow update, we step tick by tick and e
 Wrapping the environment with `Timeline` lets us visualise when each operation runs across ticks.
 
 ```python
-from async_rl import Timeline
+from async_rl.plot_timelines import Timeline
 
 env = Timeline(env)
 mode, ticks_left = "agent_step", 1
