@@ -29,6 +29,7 @@ class AsyncPPO(SemiMDPPPO):
     pending_done: jax.Array = struct.field(default_factory=lambda: jnp.bool_(False), repr=False)
     pending_truncated: jax.Array = struct.field(default_factory=lambda: jnp.bool_(False), repr=False)
     elapsed_steps: jax.Array = struct.field(default_factory=lambda: jnp.int32(0), repr=False)
+    pending_next_obs: jax.Array = struct.field(default_factory=lambda: jnp.zeros((1,), dtype=jnp.float32), repr=False)
 
     latest_raw_obs: jax.Array = struct.field(default_factory=lambda: jnp.zeros((1,), dtype=jnp.float32), repr=False)
     post_obs: jax.Array = struct.field(default_factory=lambda: jnp.zeros((1,), dtype=jnp.float32), repr=False)
@@ -66,6 +67,7 @@ class AsyncPPO(SemiMDPPPO):
             staged_action=zero_action,
             post_action=zero_action,
             latest_raw_obs=raw_obs,
+            pending_next_obs=formatted_proto,
             post_obs=formatted_proto,
             pending_params=base.train_state.params,
         )
@@ -129,7 +131,7 @@ class AsyncPPO(SemiMDPPPO):
             "done": self.pending_done,
             "truncated": self.pending_truncated,
             "duration": self.elapsed_steps.astype(jnp.float32),
-            "next_obs": self.post_obs,
+            "next_obs": jnp.where(self.pending_done, self.pending_next_obs, self.post_obs),
         }
         closed_buf = self._scatter_row(self.buffer, prev_index, write_outcome, outcome)
         decision = {"obs": self.post_obs, "action": self.post_action, "log_prob": self.post_log_prob}
@@ -247,9 +249,11 @@ class AsyncPPO(SemiMDPPPO):
         agent = agent._commit_post_update_action(post_commit)
 
         outgoing_action = agent.latest_action
+        has_outgoing = agent.has_action
         if self.noop_action is not None:
-            use_noop = act_ready & agent.has_action & agent.dispatched_current
+            use_noop = act_ready & ((~agent.has_action) | agent.dispatched_current)
             outgoing_action = jnp.where(use_noop, jnp.int32(self.noop_action), agent.latest_action)
+            has_outgoing = agent.has_action | (act_ready & agent.has_staged)
         can_mark = act_ready & agent.has_action & (~agent.post_update_cancellable)
         agent = agent.replace(dispatched_current=agent.dispatched_current | can_mark)
 
@@ -264,27 +268,11 @@ class AsyncPPO(SemiMDPPPO):
         }
         return agent, outgoing_action, {
             "dt": jnp.int32(1),
-            "has_action": agent.has_action,
+            "has_action": has_outgoing,
             "cancelled_post_update": cancelled,
             "timeline": timeline,
             "learn": learn_metrics,
         }
-
-    def _flush_on_episode_reset(self, ep_reset: jax.Array, cur_tick: jax.Array) -> AsyncPPO:
-        """Apply any pending update weights and clear leftover busy timers when an episode terminates or truncates."""
-        flush_pending = ep_reset & self.has_pending_weights
-        return self.replace(
-            train_state=self.train_state.replace(params=self._select_pending_params(flush_pending)),
-            has_pending_weights=self.has_pending_weights & (~ep_reset),
-            weights_tick=jnp.where(flush_pending, cur_tick, self.weights_tick),
-            perceive_left=jnp.where(ep_reset, jnp.int32(0), self.perceive_left),
-            act_left=jnp.where(ep_reset, jnp.int32(0), self.act_left),
-            learn_left=jnp.where(ep_reset, jnp.int32(0), self.learn_left),
-            post_update_ready=self.post_update_ready & (~ep_reset),
-            post_update_cancellable=self.post_update_cancellable & (~ep_reset),
-            has_action=self.has_action & (~ep_reset),
-            dispatched_current=self.dispatched_current & (~ep_reset),
-        )
 
     def _step_idle_tick(self, act_ready: jax.Array) -> tuple[AsyncPPO, jax.Array, dict[str, Any]]:
         """Advance one non-observation tick, launching post-update inference when ready."""
@@ -304,8 +292,8 @@ class AsyncPPO(SemiMDPPPO):
         truncated: Any,
         *,
         obs_ready: Any = True,
-    ) -> tuple[AsyncPPO, jax.Array, jax.Array, jax.Array, jax.Array]:
-        """Accumulate period reward, flush on episode end, and commit the completed transition into 1 buffer row."""
+    ) -> tuple[AsyncPPO, jax.Array, jax.Array, jax.Array]:
+        """Accumulate period reward, freeze completed episode outcomes, and commit 1 buffer row when unblocked."""
         obs_ready_b = jnp.bool_(obs_ready)
         done_b = jnp.bool_(done)
         truncated_b = jnp.bool_(truncated)
@@ -319,30 +307,36 @@ class AsyncPPO(SemiMDPPPO):
         step_discount = jnp.float32(self.gamma) ** self.elapsed_steps.astype(jnp.float32)
         discounted_sum = self.accumulated_reward + step_discount * step_reward
         next_accumulated = jnp.where(
-            self.elapsed_steps == 0,
-            step_reward,
-            jnp.where(self.pending_done, self.accumulated_reward, discounted_sum),
+            self.pending_done,
+            self.accumulated_reward,
+            jnp.where(self.elapsed_steps == 0, step_reward, discounted_sum),
         )
+        freeze_terminal = record_step & (~self.pending_done) & done_b
+        terminal_next_obs = self.replace(cursor=self.cursor + jnp.int32(1))._format_obs(true_next_obs)
 
+        # Keep in-flight timers active across auto-resets so episodes ending mid-Learn cannot waive remaining update
+        # ticks, while freezing pending_done prevents post-reset rewards from leaking into the ended episode's row.
         cancelled = obs_ready_b & self.post_update_cancellable
-        base_agent = self._flush_on_episode_reset(ep_reset, cur_tick)
-        pipeline_idle = (base_agent.perceive_left == 0) & (base_agent.act_left == 0) & (base_agent.learn_left == 0)
-        launched_obs = (pipeline_idle | base_agent.post_update_cancellable) & obs_ready_b
-        agent = base_agent.replace(
+        pipeline_idle = (self.perceive_left == 0) & (self.act_left == 0) & (self.learn_left == 0)
+        launched_obs = (pipeline_idle | self.post_update_cancellable) & obs_ready_b
+        agent = self.replace(
             tick=next_tick,
-            latest_raw_obs=jnp.where(obs_ready_b, raw_obs, base_agent.latest_raw_obs),
-            latest_obs_tick=jnp.where(obs_ready_b, cur_tick, base_agent.latest_obs_tick),
-            obs_tick=jnp.where(launched_obs, cur_tick, base_agent.obs_tick),
-            accumulated_reward=jnp.where(record_step, next_accumulated, base_agent.accumulated_reward),
-            pending_done=jnp.where(record_step, base_agent.pending_done | done_b, base_agent.pending_done),
+            latest_raw_obs=jnp.where(obs_ready_b, raw_obs, self.latest_raw_obs),
+            latest_obs_tick=jnp.where(obs_ready_b, cur_tick, self.latest_obs_tick),
+            obs_tick=jnp.where(launched_obs, cur_tick, self.obs_tick),
+            has_action=self.has_action & (~ep_reset),
+            dispatched_current=self.dispatched_current & (~ep_reset),
+            accumulated_reward=jnp.where(record_step, next_accumulated, self.accumulated_reward),
+            pending_done=jnp.where(record_step, self.pending_done | done_b, self.pending_done),
             pending_truncated=jnp.where(
-                record_step & (~base_agent.pending_done),
-                base_agent.pending_truncated | truncated_b,
-                base_agent.pending_truncated,
+                record_step & (~self.pending_done),
+                self.pending_truncated | truncated_b,
+                self.pending_truncated,
             ),
             elapsed_steps=jnp.where(
-                record_step & (~base_agent.pending_done), base_agent.elapsed_steps + jnp.int32(1), base_agent.elapsed_steps
+                record_step & (~self.pending_done), self.elapsed_steps + jnp.int32(1), self.elapsed_steps
             ),
+            pending_next_obs=jnp.where(freeze_terminal, terminal_next_obs, self.pending_next_obs),
         )
 
         commit_previous = launched_obs & agent.has_staged
@@ -355,28 +349,22 @@ class AsyncPPO(SemiMDPPPO):
             "done": agent.pending_done,
             "truncated": agent.pending_truncated,
             "duration": jnp.maximum(jnp.int32(1), agent.elapsed_steps).astype(jnp.float32),
-            "next_obs": agent._format_obs(true_next_obs),
+            "next_obs": jnp.where(agent.pending_done, agent.pending_next_obs, agent._format_obs(true_next_obs)),
         }
         committed_buffer = self._scatter_row(agent.buffer, prev_idx, commit_previous, outcome)
-        return agent.replace(buffer=committed_buffer), launched_obs, should_update, cancelled, cur_tick
+        return agent.replace(buffer=committed_buffer), launched_obs, should_update, cancelled
 
-    def stage_rollout_update(
-        self, should_update: jax.Array, ep_reset: jax.Array, cur_tick: jax.Array
-    ) -> tuple[AsyncPPO, jax.Array]:
+    def stage_rollout_update(self, should_update: jax.Array) -> tuple[AsyncPPO, jax.Array]:
         """Run a PPO rollout update when should_update is True and stage new weights until Learn finishes."""
         empty_metrics = jnp.full((len(self.metric_names),), jnp.nan, dtype=jnp.float32)
-        should_b, reset_b = jnp.bool_(should_update), jnp.bool_(ep_reset)
-        skip = (self.train_state, self.rng_key, self.pending_params, self.has_pending_weights, self.weights_tick, empty_metrics)
+        should_b = jnp.bool_(should_update)
+        skip = (self.train_state, self.rng_key, self.pending_params, self.has_pending_weights, empty_metrics)
 
-        def _run_update(_: None) -> tuple[Any, jax.Array, Any, jax.Array, jax.Array, jax.Array]:
+        def _run_update(_: None) -> tuple[Any, jax.Array, Any, jax.Array, jax.Array]:
             updated, metrics = self.update(self.buffer)
-            apply_now = should_b & reset_b
-            active_params = jax.tree.map(
-                lambda u_p, c_p: jnp.where(apply_now, u_p, c_p), updated.train_state.params, self.train_state.params
-            )
             staged_ts = jax.tree.map(
                 lambda u_s, c_s: jnp.where(should_b, u_s, c_s),
-                updated.train_state.replace(params=active_params),
+                updated.train_state.replace(params=self.train_state.params),
                 self.train_state,
             )
             staged_pending = jax.tree.map(
@@ -386,12 +374,11 @@ class AsyncPPO(SemiMDPPPO):
                 staged_ts,
                 jnp.where(should_b, updated.rng_key, self.rng_key),
                 staged_pending,
-                jnp.where(should_b, ~reset_b, self.has_pending_weights),
-                jnp.where(apply_now, cur_tick, self.weights_tick),
+                self.has_pending_weights | should_b,
                 jnp.where(should_b, metrics, empty_metrics),
             )
 
-        next_ts, next_rng, next_pending, next_hp, next_wt, learn_metrics = _cond_across_axes(
+        next_ts, next_rng, next_pending, next_hp, learn_metrics = _cond_across_axes(
             should_b, _run_update, lambda _: skip, None
         )
         return (
@@ -400,13 +387,12 @@ class AsyncPPO(SemiMDPPPO):
                 rng_key=next_rng,
                 pending_params=next_pending,
                 has_pending_weights=next_hp,
-                weights_tick=next_wt,
             ),
             learn_metrics,
         )
 
     def stage_period_decision(
-        self, obs: jax.Array, launched_obs: jax.Array, should_update: jax.Array, ep_reset: jax.Array
+        self, obs: jax.Array, launched_obs: jax.Array, should_update: jax.Array
     ) -> AsyncPPO:
         """Perceive obs, sample an action, write 1 buffer row, and start pipeline countdowns when launched_obs is True."""
         launched_b = jnp.bool_(launched_obs)
@@ -424,9 +410,7 @@ class AsyncPPO(SemiMDPPPO):
         staged_buffer = self._scatter_row(
             self.buffer, next_idx, launched_b, {"obs": dec_obs, "action": next_action, "log_prob": next_log_prob}
         )
-        next_learn_left = jnp.where(
-            jnp.bool_(should_update) & (~jnp.bool_(ep_reset)), jnp.int32(self.learn_ticks), jnp.int32(0)
-        )
+        next_learn_left = jnp.where(jnp.bool_(should_update), jnp.int32(self.learn_ticks), jnp.int32(0))
         return self.replace(
             rng_key=jnp.where(launched_b, next_rng, self.rng_key),
             buffer=staged_buffer,
@@ -472,15 +456,14 @@ class AsyncPPO(SemiMDPPPO):
 
         obs_ready = jnp.bool_(True if info is None else info.get("obs_ready", True))
         done_b = jnp.bool_(done)
-        ep_reset = obs_ready & done_b
         truncated = jnp.bool_(False if info is None else info.get("truncated", False))
         true_next_obs = obs if (info is None or "true_next_obs" not in info) else info["true_next_obs"]
 
-        agent, launched_obs, should_update, cancelled, cur_tick = self.observe_period_start(
+        agent, launched_obs, should_update, cancelled = self.observe_period_start(
             obs, true_next_obs, reward, done_b, truncated, obs_ready=obs_ready
         )
-        agent, learn_metrics = agent.stage_rollout_update(should_update, ep_reset, cur_tick)
-        agent = agent.stage_period_decision(obs, launched_obs, should_update, ep_reset)
+        agent, learn_metrics = agent.stage_rollout_update(should_update)
+        agent = agent.stage_period_decision(obs, launched_obs, should_update)
         agent, launched_post = agent._maybe_launch_post_update()
         return agent._advance_pipeline_tick(
             launched_obs | launched_post, cancelled, act_ready, learn_metrics, agent.tick

@@ -336,28 +336,20 @@ def test_async_ppo_holds_new_weights_until_learn_finishes_on_gpu() -> None:
         }
 
 
-def test_episode_end_update_flush_drops_leftover_ticks_on_gpu() -> None:
-    """AsyncEnvironment exits early on done, PPO drops learn_ticks on done, and AsyncPPO flushes updates on done."""
-    from gymnax.wrappers.purerl import LogWrapper
+def test_episode_end_completes_inflight_learn_ticks_and_freezes_terminal_reward_on_gpu() -> None:
+    """Episode resets neither waive remaining learn_ticks nor leak post-reset rewards into a terminated episode's row.
 
+    Verify PPO and SemiMDPPPO charge full learn_ticks in dt even when an update coincides with done=True.
+    Verify triggering Learn on done=True stages pending_params across learn_ticks and swaps weights when Learn ends.
+    Verify done=True mid-Learn keeps learn_left counting down while freezing the ended episode's rollout buffer row.
+    """
     assert any(device.platform == "gpu" for device in jax.devices())
     cartpole, env_config = gymnax.make("CartPole-v1")
-    logged = LogWrapper(cartpole)
-    env = AsyncEnvironment(
-        logged,
-        env_config=env_config,
-        rng_key=jax.random.key(15),
-        default_action="repeat_last",
-        ticks_per_step=jnp.int32(3),
-    )
-    obs0, env = env.reset()
+    obs0, _ = AsyncEnvironment(cartpole, env_config=env_config, rng_key=jax.random.key(15)).reset()
+    distinct_obs = obs0 + jnp.float32(5.0)
+    post_reset_obs = obs0 - jnp.float32(5.0)
 
-    # 1. Blocking dt call stopping early on done drops leftover ticks instead of advancing the next episode.
-    _, next_ev, _, ended, info_ended = jax.jit(lambda e: e.step(jnp.int32(1), dt=jnp.int32(120)))(env)
-    assert bool(ended)
-    assert int(next_ev._buffer.time) < 120
-
-    # 2. PPO and SemiMDPPPO omit learn_ticks from dt when an update coincides with done=True.
+    # 1. PPO and SemiMDPPPO charge full learn_ticks in dt even when should_update coincides with done=True.
     smdp_ag = SemiMDPPPO.init(
         cartpole.num_actions,
         obs0,
@@ -374,11 +366,15 @@ def test_episode_end_update_flush_drops_leftover_ticks_on_gpu() -> None:
     assert int(m1["dt"]) == 2
     smdp_ag, _, m2 = smdp_ag.step(obs0, jnp.float32(1.0), jnp.bool_(True), {})
     assert not bool(jnp.isnan(m2["learn"][0]))
-    assert int(m2["dt"]) == 2
-    assert int(smdp_ag.last_dt) == 2
+    assert int(m2["dt"]) == 12
+    assert int(smdp_ag.last_dt) == 12
 
-    # 3. AsyncPPO immediately applies pending update weights and clears learn_left on done=True mid-update.
-    ag = AsyncPPOObservingUpdate.init(
+    # 2. Triggering Learn right on done=True holds pending_params for all learn_ticks and swaps once learn_left reaches 0.
+    step_ag = jax.jit(lambda a, o, r, d, inf: a.step(o, r, d, inf))
+    inf_obs = {"obs_ready": jnp.bool_(True), "act_ready": jnp.bool_(True), "truncated": jnp.bool_(False)}
+    inf_idle = {"obs_ready": jnp.bool_(False), "act_ready": jnp.bool_(False), "truncated": jnp.bool_(False)}
+
+    ag_on_done = AsyncPPOObservingUpdate.init(
         cartpole.num_actions,
         obs0,
         jax.random.key(16),
@@ -387,32 +383,82 @@ def test_episode_end_update_flush_drops_leftover_ticks_on_gpu() -> None:
         epochs=2,
         perceive_ticks=1,
         act_ticks=1,
-        learn_ticks=10,
+        learn_ticks=6,
+    )
+    init_on_done_params = ag_on_done.train_state.params
+    for _ in range(3):
+        ag_on_done, _, _ = step_ag(ag_on_done, obs0, jnp.float32(1.0), jnp.bool_(False), inf_obs)
+        ag_on_done, _, _ = step_ag(ag_on_done, obs0, jnp.float32(0.0), jnp.bool_(False), inf_idle)
+    ag_on_done, _, m_done_upd = step_ag(ag_on_done, obs0, jnp.float32(2.0), jnp.bool_(True), inf_obs)
+    assert not bool(jnp.isnan(m_done_upd["learn"][0]))
+    assert bool(ag_on_done.has_pending_weights)
+    assert int(ag_on_done.learn_left) == 6
+    assert all(
+        bool(jnp.array_equal(a, b))
+        for a, b in zip(jax.tree.leaves(ag_on_done.train_state.params), jax.tree.leaves(init_on_done_params), strict=True)
+    )
+    ag_on_done, _, _ = step_ag(ag_on_done, obs0, jnp.float32(0.0), jnp.bool_(False), inf_idle)
+    for rem_expected in range(5, -1, -1):
+        ag_on_done, _, _ = step_ag(ag_on_done, obs0, jnp.float32(0.0), jnp.bool_(False), inf_idle)
+        assert int(ag_on_done.learn_left) == rem_expected
+    assert not bool(ag_on_done.has_pending_weights)
+    assert not all(
+        bool(jnp.array_equal(a, b))
+        for a, b in zip(jax.tree.leaves(ag_on_done.train_state.params), jax.tree.leaves(init_on_done_params), strict=True)
+    )
+
+    # 3. Firing done=True mid-Learn keeps learn_left counting down and isolates the ended episode's rollout buffer row.
+    ag = AsyncPPOObservingUpdate.init(
+        cartpole.num_actions,
+        obs0,
+        jax.random.key(18),
+        rollout_steps=3,
+        num_mini_batch=1,
+        epochs=2,
+        perceive_ticks=1,
+        act_ticks=1,
+        learn_ticks=6,
     )
     init_params = ag.train_state.params
-    step_ag = jax.jit(lambda a, o, r, d, inf: a.step(o, r, d, inf))
-    inf_obs = {"obs_ready": jnp.bool_(True), "act_ready": jnp.bool_(True), "truncated": jnp.bool_(False)}
-    inf_idle = {"obs_ready": jnp.bool_(False), "act_ready": jnp.bool_(False), "truncated": jnp.bool_(False)}
     for _ in range(3):
         ag, _, _ = step_ag(ag, obs0, jnp.float32(1.0), jnp.bool_(False), inf_obs)
         ag, _, _ = step_ag(ag, obs0, jnp.float32(0.0), jnp.bool_(False), inf_idle)
-    # 4th obs_ready triggers update with learn_ticks=10 and pending weights held.
     ag, _, _ = step_ag(ag, obs0, jnp.float32(1.0), jnp.bool_(False), inf_obs)
     ag, _, _ = step_ag(ag, obs0, jnp.float32(0.0), jnp.bool_(False), inf_idle)
     assert bool(ag.has_pending_weights)
-    assert int(ag.learn_left) == 10
+    assert int(ag.learn_left) == 6
+
+    # Step 1 during Learn accumulates reward 3.0; Step 2 during Learn terminates Episode k with reward 4.0.
+    ag, _, _ = step_ag(ag, obs0, jnp.float32(3.0), jnp.bool_(False), inf_obs)
+    assert int(ag.learn_left) == 5
+    inf_term = {**inf_obs, "true_next_obs": distinct_obs}
+    ag, _, m_mid_done = step_ag(ag, post_reset_obs, jnp.float32(4.0), jnp.bool_(True), inf_term)
+    assert not bool(m_mid_done["has_action"])
+    assert bool(ag.has_pending_weights)
+    assert int(ag.learn_left) == 4
     assert all(
         bool(jnp.array_equal(a, b))
         for a, b in zip(jax.tree.leaves(ag.train_state.params), jax.tree.leaves(init_params), strict=True)
     )
-    # Episode terminates mid-update -> pending weights apply immediately and learn_left resets to 0.
-    ag, _, _ = step_ag(ag, obs0, jnp.float32(1.0), jnp.bool_(True), inf_obs)
+
+    # New episode steps during remaining 4 learn_left ticks emit reward 100.0 that must not leak into Episode k's row.
+    for rem_expected in (3, 2, 1, 0):
+        ag, _, _ = step_ag(ag, post_reset_obs, jnp.float32(100.0), jnp.bool_(False), inf_obs)
+        assert int(ag.learn_left) == rem_expected
     assert not bool(ag.has_pending_weights)
-    assert int(ag.learn_left) == 0
     assert not all(
         bool(jnp.array_equal(a, b))
         for a, b in zip(jax.tree.leaves(ag.train_state.params), jax.tree.leaves(init_params), strict=True)
     )
+
+    # Next obs_ready after Learn finishes commits Episode k's frozen row at index 0 with 3.0 + gamma * 4.0 and duration 2.
+    ag, _, _ = step_ag(ag, post_reset_obs, jnp.float32(100.0), jnp.bool_(False), inf_obs)
+    expected_reward = jnp.float32(3.0) + jnp.float32(ag.gamma) * jnp.float32(4.0)
+    assert jnp.isclose(ag.buffer["reward"][0], expected_reward)
+    assert bool(ag.buffer["done"][0])
+    assert not bool(ag.buffer["truncated"][0])
+    assert float(ag.buffer["duration"][0]) == 2.0
+    assert jnp.allclose(ag.buffer["next_obs"][0][:4], distinct_obs)
 
 
 def test_continuous_brax_and_minatar_cnn_ppo_on_gpu() -> None:
@@ -662,6 +708,6 @@ if __name__ == "__main__":
     test_async_ppo_post_update_recovery_cancellation_and_observe_update_on_gpu()
     test_async_ppo_observing_update_bits_on_gpu()
     test_async_ppo_holds_new_weights_until_learn_finishes_on_gpu()
-    test_episode_end_update_flush_drops_leftover_ticks_on_gpu()
+    test_episode_end_completes_inflight_learn_ticks_and_freezes_terminal_reward_on_gpu()
     test_continuous_brax_and_minatar_cnn_ppo_on_gpu()
     test_ppo_zero_act_delay_fast_post_update_bits_and_minibatch_checks_on_gpu()

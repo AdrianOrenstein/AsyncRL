@@ -438,5 +438,5 @@ class PPO(Agent):
 
         agent, learn_metrics = _cond_across_axes(should_update, _apply_update, lambda cur: (cur, empty_metrics), agent)
         agent, action = agent._record_decision(obs)
-        dt = inference_dt + jnp.where(should_update & (~jnp.bool_(done)), jnp.int32(agent.learn_ticks), jnp.int32(0))
+        dt = inference_dt + jnp.where(should_update, jnp.int32(agent.learn_ticks), jnp.int32(0))
         return agent, action, {"dt": dt, "learn": learn_metrics}
