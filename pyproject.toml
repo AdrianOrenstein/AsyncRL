@@ -23,5 +23,5 @@ dev = [
 default-groups = ["dev"]
 
 [tool.uv.build-backend]
-module-name = ["async_rl", "algs", "envs", "interfaces"]
+module-name = ["async_rl", "algs", "envs", "interfaces", "update_agents"]
 namespace = true

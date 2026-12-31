@@ -120,8 +120,20 @@ class AsyncEnvironment:
         self,
         action: jax.Array | int | float | None = None,
         dt: int | jax.Array = 1,
+        *,
+        max_dt: int | None = None,
     ) -> tuple[jax.Array, AsyncEnvironment, jax.Array, jax.Array, dict[str, Any]]:
-        """Advance by dt ticks, stopping early if the wrapped environment terminates or truncates."""
+        """Advance up to dt ticks. The scalar reward remains the last observed reward.
+
+        info['num_rewards'] counts completed environment steps, including a
+        terminal step. info['reward_sum'] sums their rewards. Idle ticks add
+        nothing. info['rewards'] stores them in order, zero-padded to dt slots.
+
+        For dynamic dt under jit or vmap, pass a static max_dt >= dt to size
+        the array. Without a bound on traced dt, rewards is None. If too many
+        steps complete for the bound, rewards_overflow flags an incomplete
+        sequence. The sum and count always cover all completed steps.
+        """
         # Validate that reset() ran and dt is valid.
         action_is_none = action is None
         buffer = self._validate_step(dt, action_is_none)
@@ -160,25 +172,49 @@ class AsyncEnvironment:
         first_completed_step = old_time // ticks_per_step + jnp.int32(1)
         last_completed_step = new_time // ticks_per_step
 
-        def _step_while_active(carry: tuple[jax.Array, jax.Array, jax.Array, Any, Any]):
-            env_step_number, _, current_rng_key, current_env_state, _ = carry
+        # At most one environment step can finish per tick. Keep this history
+        # local to the call so an idle tick cannot replay an old reward.
+        if max_dt is None and not isinstance(dt, jax.core.Tracer):
+            max_dt = int(dt)
+        if max_dt is not None:
+            if not isinstance(max_dt, int) or max_dt < 0:
+                raise ValueError("max_dt must be a nonnegative static integer.")
+            if not isinstance(dt, jax.core.Tracer) and int(dt) > max_dt:
+                raise ValueError("dt must not exceed max_dt.")
+        last_reward = buffer.last_transition[1]
+        rewards = None if max_dt is None else jnp.zeros((max_dt, *last_reward.shape), last_reward.dtype)
+        reward_sum = jnp.zeros_like(last_reward)
+
+        def _step_while_active(carry):
+            env_step_number, _, current_rng_key, current_env_state, _, rewards, reward_sum = carry
             next_rng_key, inner_rng_key = jax.random.split(current_rng_key)
             observation, next_env_state, reward, done, env_info = self.env.step(
                 inner_rng_key, current_env_state, _action_for_step(env_step_number), self.env_config
             )
+            if max_dt:
+                index = env_step_number - first_completed_step
+                rewards = rewards.at[index].set(reward, mode="drop")
             return (
                 env_step_number + jnp.int32(1),
                 jnp.bool_(done),
                 next_rng_key,
                 next_env_state,
                 (observation, reward, done, env_info),
+                rewards,
+                reward_sum + reward,
             )
 
-        next_step_number, episode_ended, next_rng_key, next_env_state, transition = jax.lax.while_loop(
+        initial = (
+            first_completed_step, jnp.bool_(False), self.rng_key, buffer.environment_state,
+            buffer.last_transition, rewards, reward_sum,
+        )
+        result = jax.lax.while_loop(
             lambda carry: (carry[0] <= last_completed_step) & (~carry[1]),
             _step_while_active,
-            (first_completed_step, jnp.bool_(False), self.rng_key, buffer.environment_state, buffer.last_transition),
+            initial,
         )
+        next_step_number, episode_ended, next_rng_key, next_env_state, transition, rewards, reward_sum = result
+        num_rewards = next_step_number - first_completed_step
 
         # Stop advancing time if done, and record the action for any wrapped step now in progress.
         completed_steps = next_step_number - jnp.int32(1)
@@ -209,7 +245,16 @@ class AsyncEnvironment:
             self.replace(rng_key=next_rng_key, _buffer=next_buffer),
             reward,
             done,
-            {**env_info, "time": final_time, "obs_ready": obs_ready, "act_ready": act_ready},
+            {
+                **env_info,
+                "time": final_time,
+                "obs_ready": obs_ready,
+                "act_ready": act_ready,
+                "rewards": rewards,
+                "num_rewards": num_rewards,
+                "reward_sum": reward_sum,
+                "rewards_overflow": num_rewards > max_dt if max_dt is not None else jnp.bool_(False),
+            },
         )
 
     def _validate_step(self, dt: int | jax.Array, action_is_none: bool) -> _EpisodeBuffer:
